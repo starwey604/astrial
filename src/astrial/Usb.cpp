@@ -19,7 +19,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <utility>
 
@@ -415,7 +414,7 @@ public:
         // Hold the device lock across reading m_handle/m_endpoint_info and the
         // submit so a concurrently reconnecting event thread cannot close the
         // handle underneath this transfer.
-        std::shared_lock device_lock(m_device_mutex);
+        std::lock_guard device_lock(m_device_mutex);
 
         if (m_stopping.load(std::memory_order_acquire) ||
             m_state.load(std::memory_order_acquire) != UsbState::Connected)
@@ -426,9 +425,12 @@ public:
 
         m_write_callback = std::move(callback);
         m_write_size = data.size();
-        const bool append_zlp = options.append_zero_length_packet && !data.empty() &&
-                                m_endpoint_info.maximum_packet_size_out > 0 &&
-                                data.size() % m_endpoint_info.maximum_packet_size_out == 0;
+        const std::size_t mps = m_endpoint_info.maximum_packet_size_out;
+        const bool packet_aligned =
+            mps > 0 && !data.empty() &&
+            ((mps & (mps - 1U)) == 0U ? (data.size() & (mps - 1U)) == 0U
+                                      : (data.size() % mps) == 0U);
+        const bool append_zlp = options.append_zero_length_packet && packet_aligned;
 #ifdef __linux__
         m_write_transfer->flags = append_zlp ? LIBUSB_TRANSFER_ADD_ZERO_PACKET : 0;
 #else
@@ -471,7 +473,7 @@ public:
 
     [[nodiscard]] UsbBulkEndpointInfo endpoint_info() const noexcept
     {
-        std::shared_lock device_lock(m_device_mutex);
+        std::lock_guard device_lock(m_device_mutex);
         return m_endpoint_info;
     }
 
@@ -619,7 +621,7 @@ private:
             }
 
             {
-                std::unique_lock device_lock(m_device_mutex);
+                std::lock_guard device_lock(m_device_mutex);
                 m_handle = candidate;
                 m_endpoint_info = endpoint_info.value();
             }
@@ -633,7 +635,7 @@ private:
 
     void close_handle()
     {
-        std::unique_lock device_lock(m_device_mutex);
+        std::lock_guard device_lock(m_device_mutex);
         if (m_handle == nullptr) return;
         (void)libusb_release_interface(m_handle,
                                        m_config.bulk_interface.interface_number);
@@ -671,7 +673,7 @@ private:
     void cancel_write()
     {
         // Wait for an accepted cross-thread submit before trying to cancel it.
-        std::unique_lock lock(m_device_mutex);
+        std::lock_guard lock(m_device_mutex);
         if (m_write_submitted.load(std::memory_order_acquire) &&
             libusb_cancel_transfer(m_write_transfer) == LIBUSB_SUCCESS)
             ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
@@ -858,31 +860,31 @@ private:
     {
         auto& slot = *static_cast<ReadSlot*>(transfer->user_data);
         Impl& self = *slot.owner;
-        const auto error = from_transfer_status(transfer->status);
-        self.deliver_read(slot, error,
-                          transfer->actual_length > 0
-                              ? static_cast<std::size_t>(transfer->actual_length)
-                              : 0);
+        const std::error_code error =
+            (transfer->status == LIBUSB_TRANSFER_COMPLETED)
+                ? std::error_code{}
+                : from_transfer_status(transfer->status);
+        const std::size_t bytes =
+            transfer->actual_length > 0 ? static_cast<std::size_t>(transfer->actual_length) : 0;
+        self.deliver_read(slot, error, bytes);
         ASTRIAL_USB_STAT_ADD(self.m_reads_completed, 1);
+        slot.submitted = false;
         if (!error)
         {
-            ASTRIAL_USB_STAT_ADD(self.m_bytes_received,
-                transfer->actual_length > 0
-                    ? static_cast<std::size_t>(transfer->actual_length)
-                    : 0);
+            ASTRIAL_USB_STAT_ADD(self.m_bytes_received, bytes);
+            if (self.can_arm_reads())
+            {
+                self.arm_read(slot);
+            }
+            return;
         }
-        else if (error != make_error_code(UsbError::TransferCancelled))
+        if (error != make_error_code(UsbError::TransferCancelled))
         {
             ASTRIAL_USB_STAT_ADD(self.m_errors, 1);
         }
-        slot.submitted = false;
         if (error == make_error_code(UsbError::DeviceDisconnected))
         {
             self.mark_disconnected(error);
-        }
-        else if (!error && self.can_arm_reads())
-        {
-            self.arm_read(slot);
         }
     }
 
@@ -911,7 +913,10 @@ private:
 
     void handle_write_completion(libusb_transfer* transfer)
     {
-        auto error = from_transfer_status(transfer->status);
+        std::error_code error =
+            (transfer->status == LIBUSB_TRANSFER_COMPLETED)
+                ? std::error_code{}
+                : from_transfer_status(transfer->status);
 #ifndef __linux__
         if (!error && m_write_needs_zlp)
         {
@@ -933,7 +938,7 @@ private:
         const std::size_t transferred = !error ? m_write_size : 0;
         m_write_size = 0;
         m_write_submitted.store(false, std::memory_order_release);
-        if (error == make_error_code(UsbError::DeviceDisconnected))
+        if (error && error == make_error_code(UsbError::DeviceDisconnected))
         {
             mark_disconnected(error);
         }
@@ -1031,9 +1036,9 @@ private:
     std::mutex m_read_lifecycle_mutex;
     // Protects m_handle and m_endpoint_info against the cross-thread write path.
     // The event thread touches both from its own thread when arming reads and
-    // completing writes; async_write_borrowed() and endpoint_info() take a
-    // shared lock, while handle (re)open and close take a unique lock.
-    mutable std::shared_mutex m_device_mutex;
+    // completing writes; async_write_borrowed(), endpoint_info(), handle
+    // (re)open, cancel, and close acquire this mutex.
+    mutable std::mutex m_device_mutex;
     ReadBufferProvider m_read_provider;
     ReadCallback m_read_callback;
     OwnedReadCallback m_owned_read_callback;
