@@ -238,6 +238,8 @@ std::error_code make_error_code(UsbError error)
 
 class UsbBulkDevice::Impl
 {
+    enum class ReadState { Idle, Running, StopRequested, Closed };
+
 public:
     struct ReadSlot
     {
@@ -246,7 +248,8 @@ public:
         UsbBorrowedBuffer buffer{};
         // Non-empty only in the library-owned read mode.
         std::span<uint8_t> owned_storage{};
-        std::atomic<bool> submitted{false};
+        bool submitted{}; // Event thread only, including cancellation.
+        std::size_t index{};
     };
 
     struct OwnedAllocation
@@ -281,6 +284,7 @@ public:
         {
             auto slot = std::make_unique<ReadSlot>();
             slot->owner = this;
+            slot->index = index;
             slot->transfer = libusb_alloc_transfer(0);
             if (slot->transfer == nullptr)
             {
@@ -312,14 +316,15 @@ public:
         {
             return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
         }
-        if (m_event_thread.joinable() &&
-            m_event_thread.get_id() == std::this_thread::get_id())
+        if (s_event_owner == this)
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
 
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
-        if (m_reads_enabled.load())
+        if (m_stopping.load(std::memory_order_acquire))
+            return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
+        if (m_read_state.load() != ReadState::Idle)
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
@@ -332,9 +337,7 @@ public:
         m_owned_reads.store(true, std::memory_order_release);
         m_read_provider = {};
         m_read_callback = {};
-        m_reads_enabled.store(true);
-        wake_event_thread();
-        return {};
+        return enable_reads();
     }
 
     tl::expected<void, std::error_code>
@@ -352,14 +355,15 @@ public:
         // waiting for the event thread to retire in-flight reads. Calling
         // either start function from the event thread could therefore deadlock,
         // so reject it the same way stop_reads() does.
-        if (m_event_thread.joinable() &&
-            m_event_thread.get_id() == std::this_thread::get_id())
+        if (s_event_owner == this)
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
 
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
-        if (m_reads_enabled.load())
+        if (m_stopping.load(std::memory_order_acquire))
+            return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
+        if (m_read_state.load() != ReadState::Idle)
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
@@ -367,42 +371,21 @@ public:
         m_read_callback = std::move(callback);
         m_owned_read_callback = {};
         m_owned_reads.store(false, std::memory_order_release);
-        m_reads_enabled.store(true);
-        wake_event_thread();
-        return {};
+        return enable_reads();
     }
 
     tl::expected<void, std::error_code> stop_reads()
     {
-        if (m_event_thread.joinable() &&
-            m_event_thread.get_id() == std::this_thread::get_id())
+        if (s_event_owner == this)
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
 
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
-        if (!m_reads_enabled.exchange(false)) return {};
-
-        while (m_arming_reads.load()) m_arming_reads.wait(true);
-        for (const auto& slot : m_read_slots)
-        {
-            if (slot->submitted.load(std::memory_order_acquire))
-            {
-                if (libusb_cancel_transfer(slot->transfer) == LIBUSB_SUCCESS)
-                {
-                    ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-                }
-            }
-        }
+        ReadState running = ReadState::Running;
+        if (!m_read_state.compare_exchange_strong(running, ReadState::StopRequested)) return {};
         wake_event_thread();
-
-        for (const auto& slot : m_read_slots)
-        {
-            while (slot->submitted.load(std::memory_order_acquire))
-            {
-                slot->submitted.wait(true, std::memory_order_acquire);
-            }
-        }
+        m_read_state.wait(ReadState::StopRequested);
         m_read_provider = {};
         m_read_callback = {};
         release_owned_buffers();
@@ -411,6 +394,7 @@ public:
 
     void resume_reads()
     {
+        m_reads_paused.store(false, std::memory_order_relaxed);
         wake_event_thread();
     }
 
@@ -428,6 +412,11 @@ public:
         {
             return tl::make_unexpected(make_error_code(UsbError::InterfaceBusy));
         }
+        // Hold the device lock across reading m_handle/m_endpoint_info and the
+        // submit so a concurrently reconnecting event thread cannot close the
+        // handle underneath this transfer.
+        std::shared_lock device_lock(m_device_mutex);
+
         if (m_stopping.load(std::memory_order_acquire) ||
             m_state.load(std::memory_order_acquire) != UsbState::Connected)
         {
@@ -435,17 +424,16 @@ public:
             return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
         }
 
-        // Hold the device lock across reading m_handle/m_endpoint_info and the
-        // submit so a concurrently reconnecting event thread cannot close the
-        // handle underneath this transfer.
-        std::shared_lock device_lock(m_device_mutex);
-
         m_write_callback = std::move(callback);
         m_write_size = data.size();
-        m_write_needs_zlp = options.append_zero_length_packet && !data.empty() &&
-                            m_endpoint_info.maximum_packet_size_out > 0 &&
-                            data.size() % m_endpoint_info.maximum_packet_size_out == 0;
-        m_write_zlp_phase = false;
+        const bool append_zlp = options.append_zero_length_packet && !data.empty() &&
+                                m_endpoint_info.maximum_packet_size_out > 0 &&
+                                data.size() % m_endpoint_info.maximum_packet_size_out == 0;
+#ifdef __linux__
+        m_write_transfer->flags = append_zlp ? LIBUSB_TRANSFER_ADD_ZERO_PACKET : 0;
+#else
+        m_write_needs_zlp = append_zlp;
+#endif
         libusb_fill_bulk_transfer(m_write_transfer, m_handle,
                                   m_config.bulk_interface.endpoint_out,
                                   const_cast<unsigned char*>(data.data()),
@@ -461,11 +449,6 @@ public:
             return tl::make_unexpected(from_libusb_error(result));
         }
         ASTRIAL_USB_STAT_ADD(m_writes_submitted, 1);
-        if (m_stopping.load(std::memory_order_acquire) &&
-            libusb_cancel_transfer(m_write_transfer) == LIBUSB_SUCCESS)
-        {
-            ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-        }
         return {};
     }
 
@@ -499,7 +482,7 @@ public:
         {
             info.buffer_size =
                 m_owned_buffer_size.load(std::memory_order_relaxed);
-            info.depth = m_read_slots.size();
+            info.depth = m_config.read_queue_depth;
             info.page_aligned = true;
             info.zero_copy = m_owned_zero_copy.load(std::memory_order_relaxed);
         }
@@ -529,39 +512,24 @@ public:
         if (first_close)
         {
             m_state.store(UsbState::Closed, std::memory_order_release);
-            for (const auto& slot : m_read_slots)
-            {
-                if (slot->submitted.load(std::memory_order_acquire))
-                {
-                    if (libusb_cancel_transfer(slot->transfer) == LIBUSB_SUCCESS)
-                    {
-                        ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-                    }
-                }
-            }
-            if (m_write_submitted.load(std::memory_order_acquire))
-            {
-                if (libusb_cancel_transfer(m_write_transfer) == LIBUSB_SUCCESS)
-                {
-                    ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-                }
-            }
             wake_event_thread();
         }
 
         // close() is valid from a completion callback. Cleanup is deferred
         // until a different thread destroys the object or calls close again.
-        if (m_event_thread.joinable() &&
-            m_event_thread.get_id() == std::this_thread::get_id())
+        if (s_event_owner == this)
         {
             return;
         }
+        std::lock_guard close_lock(m_close_mutex);
         if (m_event_thread.joinable())
         {
             m_event_thread.join();
         }
 
-        if (m_cleanup_done.exchange(true, std::memory_order_acq_rel)) return;
+        if (m_cleanup_done) return;
+        m_cleanup_done = true;
+        std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
         release_owned_buffers();
         for (const auto& slot : m_read_slots)
         {
@@ -574,6 +542,7 @@ public:
             m_write_transfer = nullptr;
         }
         close_handle();
+        std::lock_guard wake_lock(m_wake_mutex);
         if (m_context != nullptr)
         {
             libusb_exit(m_context);
@@ -672,49 +641,89 @@ private:
         m_handle = nullptr;
     }
 
-    bool transfers_active() const
+    tl::expected<void, std::error_code> enable_reads()
     {
-        if (m_write_active.load(std::memory_order_acquire)) return true;
+        m_reads_paused.store(false, std::memory_order_relaxed);
+        ReadState idle = ReadState::Idle;
+        if (!m_read_state.compare_exchange_strong(idle, ReadState::Running))
+            return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
+        wake_event_thread();
+        return {};
+    }
+
+    bool reads_active() const
+    {
         return std::any_of(m_read_slots.begin(), m_read_slots.end(), [](const auto& slot)
         {
-            return slot->submitted.load(std::memory_order_acquire);
+            return slot->submitted;
         });
+    }
+
+    void cancel_reads()
+    {
+        for (const auto& slot : m_read_slots)
+        {
+            if (slot->submitted && libusb_cancel_transfer(slot->transfer) == LIBUSB_SUCCESS)
+                ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
+        }
+    }
+
+    void cancel_write()
+    {
+        // Wait for an accepted cross-thread submit before trying to cancel it.
+        std::unique_lock lock(m_device_mutex);
+        if (m_write_submitted.load(std::memory_order_acquire) &&
+            libusb_cancel_transfer(m_write_transfer) == LIBUSB_SUCCESS)
+            ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
     }
 
     void wake_event_thread()
     {
+        std::lock_guard lock(m_wake_mutex);
         if (m_context != nullptr) libusb_interrupt_event_handler(m_context);
+    }
+
+    void handle_events()
+    {
+        timeval timeout = state() == UsbState::Reconnecting ? timeval{0, 10000}
+                                                            : timeval{1, 0};
+        const int result = libusb_handle_events_timeout_completed(m_context, &timeout, nullptr);
+        if (result != LIBUSB_SUCCESS && result != LIBUSB_ERROR_INTERRUPTED)
+            mark_disconnected(from_libusb_error(result));
+    }
+
+    // Called only by the event thread, outside libusb callbacks. No submit
+    // can overlap the cancellation pass. Acknowledge only after every buffer
+    // has been returned and its callback has finished.
+    void drain_reads(ReadState next)
+    {
+        cancel_reads();
+        while (reads_active()) handle_events();
+        if (m_read_state.exchange(next) == ReadState::StopRequested)
+            m_read_state.notify_one();
     }
 
     void event_loop()
     {
+        s_event_owner = this;
         while (!m_stopping.load(std::memory_order_acquire))
         {
-            if (m_state.load(std::memory_order_acquire) == UsbState::Connected)
-            {
+            if (m_read_state.load(std::memory_order_acquire) == ReadState::StopRequested)
+                drain_reads(ReadState::Idle);
+            else if (state() == UsbState::Connected)
                 arm_reads();
-            }
-            else if (m_state.load(std::memory_order_acquire) == UsbState::Reconnecting &&
+            else if (state() == UsbState::Reconnecting &&
                      std::chrono::steady_clock::now() >= m_next_reconnect &&
-                     !transfers_active())
-            {
+                     !m_write_active.load(std::memory_order_acquire) && !reads_active())
                 attempt_reconnect();
-            }
 
-            timeval timeout{0, 10000};
-            const int result = libusb_handle_events_timeout_completed(m_context, &timeout,
-                                                                       nullptr);
-            if (result != LIBUSB_SUCCESS && result != LIBUSB_ERROR_INTERRUPTED)
-            {
-                mark_disconnected(from_libusb_error(result));
-            }
+            handle_events();
         }
 
-        while (transfers_active())
-        {
-            timeval timeout{0, 10000};
-            (void)libusb_handle_events_timeout_completed(m_context, &timeout, nullptr);
-        }
+        cancel_write();
+        drain_reads(ReadState::Closed);
+        while (m_write_active.load(std::memory_order_acquire)) handle_events();
+        s_event_owner = nullptr;
     }
 
     // Prefers libusb DMA memory (zero-copy) and falls back to page-aligned
@@ -787,61 +796,62 @@ private:
         m_owned_buffer_size.store(0, std::memory_order_relaxed);
     }
 
-    void arm_reads()
+    bool can_arm_reads() const
     {
-        m_arming_reads.store(true);
-        if (!m_reads_enabled.load())
+        return m_read_state.load(std::memory_order_acquire) == ReadState::Running &&
+               !m_stopping.load(std::memory_order_acquire) && state() == UsbState::Connected &&
+               !m_reads_paused.load(std::memory_order_relaxed);
+    }
+
+    void arm_read(ReadSlot& slot)
+    {
+        if (m_owned_reads.load(std::memory_order_acquire))
+            slot.buffer = {slot.owned_storage, slot.index};
+        else
         {
-            m_arming_reads.store(false);
-            m_arming_reads.notify_all();
+            // Publish the pause *before* asking: a concurrent resume during
+            // an empty acquisition must not be overwritten after it returns.
+            m_reads_paused.store(true, std::memory_order_relaxed);
+            slot.buffer = m_read_provider();
+            if (slot.buffer.bytes.empty()) return;
+            m_reads_paused.store(false, std::memory_order_relaxed);
+            if (!can_arm_reads()) // The provider itself may have closed us.
+            {
+                deliver_read(slot, UsbError::TransferCancelled, 0);
+                return;
+            }
+        }
+        if (slot.buffer.bytes.size() > static_cast<std::size_t>(INT_MAX))
+        {
+            deliver_read(slot, UsbError::InvalidArgument, 0);
             return;
         }
 
-        for (std::size_t index = 0; index < m_read_slots.size(); ++index)
+        libusb_fill_bulk_transfer(slot.transfer, m_handle, m_config.bulk_interface.endpoint_in,
+                                  slot.buffer.bytes.data(), static_cast<int>(slot.buffer.bytes.size()),
+                                  read_completed, &slot, 0);
+        const int result = libusb_submit_transfer(slot.transfer);
+        if (result != LIBUSB_SUCCESS)
         {
-            auto& slot = m_read_slots[index];
-            if (slot->submitted.load(std::memory_order_acquire)) continue;
+            ASTRIAL_USB_STAT_ADD(m_errors, 1);
+            deliver_read(slot, from_libusb_error(result), 0);
+            if (result == LIBUSB_ERROR_NO_DEVICE) mark_disconnected(UsbError::DeviceDisconnected);
+            return;
+        }
+        slot.submitted = true;
+        ASTRIAL_USB_STAT_ADD(m_reads_submitted, 1);
+    }
 
-            if (m_owned_reads.load(std::memory_order_acquire))
+    void arm_reads()
+    {
+        for (const auto& slot : m_read_slots)
+        {
+            if (!slot->submitted)
             {
-                slot->buffer = {slot->owned_storage, index};
-            }
-            else
-            {
-                slot->buffer = m_read_provider();
-            }
-            if (slot->buffer.bytes.empty()) continue;
-            if (slot->buffer.bytes.size() > static_cast<std::size_t>(INT_MAX))
-            {
-                deliver_read(*slot, UsbError::InvalidArgument, 0);
-                continue;
-            }
-
-            libusb_fill_bulk_transfer(slot->transfer, m_handle,
-                                      m_config.bulk_interface.endpoint_in,
-                                      slot->buffer.bytes.data(),
-                                      static_cast<int>(slot->buffer.bytes.size()),
-                                      read_completed, slot.get(), 0);
-            slot->submitted.store(true, std::memory_order_release);
-            const int result = libusb_submit_transfer(slot->transfer);
-            if (result != LIBUSB_SUCCESS)
-            {
-                slot->submitted.store(false, std::memory_order_release);
-                ASTRIAL_USB_STAT_ADD(m_errors, 1);
-                deliver_read(*slot, from_libusb_error(result), 0);
-                if (result == LIBUSB_ERROR_NO_DEVICE)
-                {
-                    mark_disconnected(UsbError::DeviceDisconnected);
-                    break;
-                }
-            }
-            else
-            {
-                ASTRIAL_USB_STAT_ADD(m_reads_submitted, 1);
+                if (!can_arm_reads()) break;
+                arm_read(*slot);
             }
         }
-        m_arming_reads.store(false);
-        m_arming_reads.notify_all();
     }
 
     static void LIBUSB_CALL read_completed(libusb_transfer* transfer)
@@ -865,11 +875,14 @@ private:
         {
             ASTRIAL_USB_STAT_ADD(self.m_errors, 1);
         }
-        slot.submitted.store(false, std::memory_order_release);
-        slot.submitted.notify_all();
+        slot.submitted = false;
         if (error == make_error_code(UsbError::DeviceDisconnected))
         {
             self.mark_disconnected(error);
+        }
+        else if (!error && self.can_arm_reads())
+        {
+            self.arm_read(slot);
         }
     }
 
@@ -899,22 +912,26 @@ private:
     void handle_write_completion(libusb_transfer* transfer)
     {
         auto error = from_transfer_status(transfer->status);
-        if (!error && m_write_needs_zlp && !m_write_zlp_phase)
+#ifndef __linux__
+        if (!error && m_write_needs_zlp)
         {
-            m_write_zlp_phase = true;
-            libusb_fill_bulk_transfer(m_write_transfer, m_handle,
-                                      m_config.bulk_interface.endpoint_out,
-                                      nullptr, 0, write_completed, this, 0);
-            const int result = libusb_submit_transfer(m_write_transfer);
-            if (result == LIBUSB_SUCCESS) return;
-            error = from_libusb_error(result);
+            m_write_needs_zlp = false;
+            if (state() != UsbState::Connected)
+                error = UsbError::TransferCancelled;
+            else
+            {
+                libusb_fill_bulk_transfer(m_write_transfer, m_handle,
+                                          m_config.bulk_interface.endpoint_out,
+                                          nullptr, 0, write_completed, this, 0);
+                const int result = libusb_submit_transfer(m_write_transfer);
+                if (result == LIBUSB_SUCCESS) return;
+                error = from_libusb_error(result);
+            }
         }
-
+#endif
         WriteCallback callback = std::move(m_write_callback);
         const std::size_t transferred = !error ? m_write_size : 0;
         m_write_size = 0;
-        m_write_needs_zlp = false;
-        m_write_zlp_phase = false;
         m_write_submitted.store(false, std::memory_order_release);
         if (error == make_error_code(UsbError::DeviceDisconnected))
         {
@@ -943,23 +960,9 @@ private:
             return;
         }
 
-        for (const auto& slot : m_read_slots)
-        {
-            if (slot->submitted.load(std::memory_order_acquire))
-            {
-                if (libusb_cancel_transfer(slot->transfer) == LIBUSB_SUCCESS)
-                {
-                    ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-                }
-            }
-        }
-        if (m_write_submitted.load(std::memory_order_acquire))
-        {
-            if (libusb_cancel_transfer(m_write_transfer) == LIBUSB_SUCCESS)
-            {
-                ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
-            }
-        }
+        wake_event_thread();
+        cancel_reads();
+        cancel_write();
         m_next_reconnect = std::chrono::steady_clock::now() + m_config.reconnect_interval;
 
         std::function<void(const std::error_code&)> callback;
@@ -975,6 +978,9 @@ private:
         // DMA buffers are scoped to the file descriptor behind the old handle,
         // so release them while it is still open and reallocate against the new
         // handle to keep the read path zero-copy.
+        // stop_reads may hold this mutex waiting for our drain acknowledgment.
+        std::unique_lock lifecycle_lock(m_read_lifecycle_mutex, std::try_to_lock);
+        if (!lifecycle_lock) return;
         const bool owned = m_owned_reads.load(std::memory_order_acquire);
         const std::size_t owned_size =
             m_owned_buffer_size.load(std::memory_order_relaxed);
@@ -992,11 +998,15 @@ private:
         {
             // Out of memory: stop the read loop instead of submitting against
             // buffers that do not exist.
-            m_reads_enabled.store(false);
+            m_read_state.store(ReadState::Idle);
             release_owned_buffers();
         }
 
-        m_state.store(UsbState::Connected, std::memory_order_release);
+        m_reads_paused.store(false, std::memory_order_relaxed);
+        UsbState expected = UsbState::Reconnecting;
+        if (!m_state.compare_exchange_strong(expected, UsbState::Connected)) return;
+        lifecycle_lock.unlock();
+        wake_event_thread();
         ASTRIAL_USB_STAT_ADD(m_reconnects, 1);
         std::function<void()> callback;
         {
@@ -1013,6 +1023,9 @@ private:
     std::vector<std::unique_ptr<ReadSlot>> m_read_slots;
     libusb_transfer* m_write_transfer{};
     std::thread m_event_thread;
+    inline static thread_local Impl* s_event_owner{};
+    std::mutex m_close_mutex;
+    std::mutex m_wake_mutex;
 
     mutable std::mutex m_mutex;
     std::mutex m_read_lifecycle_mutex;
@@ -1031,16 +1044,17 @@ private:
     WriteCallback m_write_callback;
     std::function<void(const std::error_code&)> m_disconnect_callback;
     std::function<void()> m_reconnect_callback;
-    std::atomic<bool> m_reads_enabled{false};
-    std::atomic<bool> m_arming_reads{false};
+    std::atomic<ReadState> m_read_state{ReadState::Idle};
+    std::atomic<bool> m_reads_paused{false};
     std::atomic<bool> m_write_active{false};
     std::atomic<bool> m_write_submitted{false};
     std::size_t m_write_size{};
+#ifndef __linux__
     bool m_write_needs_zlp{};
-    bool m_write_zlp_phase{};
+#endif
     std::atomic<UsbState> m_state{UsbState::Disconnected};
     std::atomic<bool> m_stopping{false};
-    std::atomic<bool> m_cleanup_done{false};
+    bool m_cleanup_done{}; // Protected by m_close_mutex.
 #if ASTRIAL_USB_HAS_STATS
     // Kept on their own cache line so the event thread's hot flag updates and
     // any stats() reader do not share one with the counters.

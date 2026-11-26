@@ -9,6 +9,19 @@ if (TARGET astrial_usb)
     add_test(NAME astrial_usb_smoke COMMAND astrial_usb_smoke)
     set_tests_properties(astrial_usb_smoke PROPERTIES TIMEOUT 15)
 
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+        add_executable(astrial_usb_hotpath usb_hotpath.cpp)
+        target_link_libraries(astrial_usb_hotpath PRIVATE astrial::usb LibUSB::LibUSB)
+        foreach (fn get_device_list free_device_list get_device_descriptor open close
+                 get_active_config_descriptor free_config_descriptor claim_interface
+                 release_interface dev_mem_alloc submit_transfer cancel_transfer
+                 interrupt_event_handler handle_events_timeout_completed)
+            target_link_options(astrial_usb_hotpath PRIVATE "LINKER:--wrap=libusb_${fn}")
+        endforeach ()
+        add_test(NAME astrial_usb_hotpath COMMAND astrial_usb_hotpath)
+        set_tests_properties(astrial_usb_hotpath PROPERTIES TIMEOUT 15)
+    endif ()
+
     if (ASTRIAL_BUILD_USB_HIL)
         add_executable(astrial_usb_lifecycle_hil usb_lifecycle_hil.cpp)
         target_link_libraries(astrial_usb_lifecycle_hil PRIVATE astrial::usb)
