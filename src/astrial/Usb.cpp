@@ -299,7 +299,10 @@ public:
         }
 
         m_state.store(UsbState::Connected, std::memory_order_release);
-        m_event_thread = std::thread([this] { event_loop(); });
+        if (m_config.run_event_thread)
+        {
+            m_event_thread = std::thread([this] { event_loop(); });
+        }
         return {};
     }
 
@@ -383,8 +386,16 @@ public:
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
         ReadState running = ReadState::Running;
         if (!m_read_state.compare_exchange_strong(running, ReadState::StopRequested)) return {};
-        wake_event_thread();
-        m_read_state.wait(ReadState::StopRequested);
+        if (m_config.run_event_thread)
+        {
+            wake_event_thread();
+            m_read_state.wait(ReadState::StopRequested);
+        }
+        else
+        {
+            EventOwnerGuard owner_guard(this);
+            drain_reads(ReadState::Idle);
+        }
         m_read_provider = {};
         m_read_callback = {};
         release_owned_buffers();
@@ -394,7 +405,15 @@ public:
     void resume_reads()
     {
         m_reads_paused.store(false, std::memory_order_relaxed);
-        wake_event_thread();
+        if (m_config.run_event_thread)
+        {
+            wake_event_thread();
+        }
+        else if (can_arm_reads())
+        {
+            EventOwnerGuard owner_guard(this);
+            arm_reads();
+        }
     }
 
     tl::expected<void, std::error_code>
@@ -514,7 +533,7 @@ public:
         if (first_close)
         {
             m_state.store(UsbState::Closed, std::memory_order_release);
-            wake_event_thread();
+            if (m_config.run_event_thread) wake_event_thread();
         }
 
         // close() is valid from a completion callback. Cleanup is deferred
@@ -531,6 +550,13 @@ public:
 
         if (m_cleanup_done) return;
         m_cleanup_done = true;
+        if (!m_config.run_event_thread && m_context != nullptr)
+        {
+            EventOwnerGuard owner_guard(this);
+            cancel_write();
+            drain_reads(ReadState::Closed);
+            while (m_write_active.load(std::memory_order_acquire)) handle_events();
+        }
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
         release_owned_buffers();
         for (const auto& slot : m_read_slots)
@@ -552,7 +578,88 @@ public:
         }
     }
 
+    tl::expected<bool, std::error_code> poll_events(std::chrono::microseconds timeout)
+    {
+        if (m_config.run_event_thread)
+        {
+            return tl::make_unexpected(make_error_code(UsbError::NotSupported));
+        }
+        if (m_stopping.load(std::memory_order_acquire) || m_context == nullptr)
+        {
+            return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
+        }
+
+        EventOwnerGuard owner_guard(this);
+        int completed = 0;
+        PollCompletedGuard completed_guard(m_poll_completed, completed);
+
+        if (m_read_state.load(std::memory_order_acquire) == ReadState::StopRequested)
+            drain_reads(ReadState::Idle);
+        else if (state() == UsbState::Connected && can_arm_reads())
+            arm_reads();
+        else if (state() == UsbState::Reconnecting &&
+                 std::chrono::steady_clock::now() >= m_next_reconnect &&
+                 !m_write_active.load(std::memory_order_acquire) && !reads_active())
+            attempt_reconnect();
+
+        timeval tv{};
+        int* completed_arg = nullptr;
+        if (timeout.count() > 0)
+        {
+            const auto total_us = timeout.count();
+            tv.tv_sec = static_cast<decltype(tv.tv_sec)>(total_us / 1000000);
+            tv.tv_usec = static_cast<decltype(tv.tv_usec)>(total_us % 1000000);
+            completed_arg = &completed;
+        }
+        const int result =
+            libusb_handle_events_timeout_completed(m_context, &tv, completed_arg);
+        if (result != LIBUSB_SUCCESS && result != LIBUSB_ERROR_INTERRUPTED)
+        {
+            const auto error = from_libusb_error(result);
+            mark_disconnected(error);
+            return tl::make_unexpected(error);
+        }
+        return completed != 0;
+    }
+
 private:
+    class EventOwnerGuard
+    {
+    public:
+        explicit EventOwnerGuard(Impl* self) noexcept : m_previous(s_event_owner)
+        {
+            s_event_owner = self;
+        }
+        ~EventOwnerGuard()
+        {
+            s_event_owner = m_previous;
+        }
+        EventOwnerGuard(const EventOwnerGuard&) = delete;
+        EventOwnerGuard& operator=(const EventOwnerGuard&) = delete;
+
+    private:
+        Impl* m_previous{};
+    };
+
+    class PollCompletedGuard
+    {
+    public:
+        PollCompletedGuard(int*& target, int& flag) noexcept
+            : m_target(target), m_previous(target)
+        {
+            m_target = &flag;
+        }
+        ~PollCompletedGuard()
+        {
+            m_target = m_previous;
+        }
+        PollCompletedGuard(const PollCompletedGuard&) = delete;
+        PollCompletedGuard& operator=(const PollCompletedGuard&) = delete;
+
+    private:
+        int*& m_target;
+        int* m_previous{};
+    };
     tl::expected<void, std::error_code> open_matching_device()
     {
         libusb_device** devices{};
@@ -649,7 +756,15 @@ private:
         ReadState idle = ReadState::Idle;
         if (!m_read_state.compare_exchange_strong(idle, ReadState::Running))
             return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
-        wake_event_thread();
+        if (m_config.run_event_thread)
+        {
+            wake_event_thread();
+        }
+        else if (can_arm_reads())
+        {
+            EventOwnerGuard owner_guard(this);
+            arm_reads();
+        }
         return {};
     }
 
@@ -860,6 +975,7 @@ private:
     {
         auto& slot = *static_cast<ReadSlot*>(transfer->user_data);
         Impl& self = *slot.owner;
+        if (self.m_poll_completed != nullptr) *self.m_poll_completed = 1;
         const std::error_code error =
             (transfer->status == LIBUSB_TRANSFER_COMPLETED)
                 ? std::error_code{}
@@ -934,6 +1050,7 @@ private:
             }
         }
 #endif
+        if (m_poll_completed != nullptr) *m_poll_completed = 1;
         WriteCallback callback = std::move(m_write_callback);
         const std::size_t transferred = !error ? m_write_size : 0;
         m_write_size = 0;
@@ -965,7 +1082,7 @@ private:
             return;
         }
 
-        wake_event_thread();
+        if (m_config.run_event_thread) wake_event_thread();
         cancel_reads();
         cancel_write();
         m_next_reconnect = std::chrono::steady_clock::now() + m_config.reconnect_interval;
@@ -1011,7 +1128,7 @@ private:
         UsbState expected = UsbState::Reconnecting;
         if (!m_state.compare_exchange_strong(expected, UsbState::Connected)) return;
         lifecycle_lock.unlock();
-        wake_event_thread();
+        if (m_config.run_event_thread) wake_event_thread();
         ASTRIAL_USB_STAT_ADD(m_reconnects, 1);
         std::function<void()> callback;
         {
@@ -1029,6 +1146,7 @@ private:
     libusb_transfer* m_write_transfer{};
     std::thread m_event_thread;
     inline static thread_local Impl* s_event_owner{};
+    int* m_poll_completed{};
     std::mutex m_close_mutex;
     std::mutex m_wake_mutex;
 
@@ -1241,6 +1359,15 @@ UsbBulkStats UsbBulkDevice::stats() const noexcept
 void UsbBulkDevice::close()
 {
     if (m_impl) m_impl->close();
+}
+
+tl::expected<bool, std::error_code> UsbBulkDevice::poll_events(std::chrono::microseconds timeout)
+{
+    if (!m_impl)
+    {
+        return tl::make_unexpected(make_error_code(UsbError::DeviceDisconnected));
+    }
+    return m_impl->poll_events(timeout);
 }
 
 class UsbReadBufferPool::Impl

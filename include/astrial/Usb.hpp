@@ -76,6 +76,7 @@ struct UsbBulkConfig
     bool auto_detach_kernel_driver{true};
     bool auto_reconnect{true};
     std::chrono::milliseconds reconnect_interval{500};
+    bool run_event_thread{true};
 };
 
 struct UsbBulkEndpointInfo
@@ -192,6 +193,12 @@ public:
     // May be called from a callback. The object itself must be destroyed from
     // another thread so its event thread can be joined safely.
     void close();
+
+    // Drive libusb event handling on the caller thread when
+    // `UsbBulkConfig::run_event_thread` is false. Returns true if any transfer
+    // completed, false on timeout/idle, or NotSupported when an internal event
+    // thread is running.
+    tl::expected<bool, std::error_code> poll_events(std::chrono::microseconds timeout);
 
 private:
     class Impl;

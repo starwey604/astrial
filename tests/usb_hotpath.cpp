@@ -25,6 +25,7 @@ void check(bool ok, const char* message)
 std::mutex mutex;
 std::condition_variable changed;
 bool interrupted{};
+bool expect_default_timeout{true};
 thread_local bool dispatching{};
 libusb_transfer* pending_read{};
 std::deque<libusb_transfer*> ready;
@@ -132,9 +133,21 @@ void __wrap_libusb_interrupt_event_handler(libusb_context*)
 }
 int __wrap_libusb_handle_events_timeout_completed(libusb_context*, timeval* tv, int*)
 {
-    check(tv->tv_sec == 1 && tv->tv_usec == 0, "unexpected connected/drain timeout");
+    if (expect_default_timeout)
+    {
+        check(tv->tv_sec == 1 && tv->tv_usec == 0, "unexpected connected/drain timeout");
+    }
     std::unique_lock lock(mutex);
-    changed.wait(lock, [] { return interrupted || !ready.empty(); });
+    if (expect_default_timeout)
+    {
+        changed.wait(lock, [] { return interrupted || !ready.empty(); });
+    }
+    else if (!interrupted && ready.empty() && (tv->tv_sec > 0 || tv->tv_usec > 0))
+    {
+        changed.wait_for(lock,
+                         std::chrono::seconds(tv->tv_sec) + std::chrono::microseconds(tv->tv_usec),
+                         [] { return interrupted || !ready.empty(); });
+    }
     interrupted = false;
     if (!ready.empty())
     {
@@ -237,4 +250,81 @@ int main()
     while (device.state() != UsbState::Closed) std::this_thread::yield();
     device.close();
     check(reads == 6 && inline_reads == 2, "owned rearm or callback close failed");
+
+    // Verify poll_events returns NotSupported when run_event_thread is active.
+    {
+        UsbBulkConfig threaded_cfg = config;
+        auto threaded = UsbBulkDevice::open(threaded_cfg).value();
+        auto polled = threaded.poll_events(std::chrono::microseconds{0});
+        check(!polled && polled.error() == UsbError::NotSupported,
+              "threaded device must reject poll_events");
+    }
+
+    // Verify owner-driven (run_event_thread = false) reads, pause/resume, writes, stop and close.
+    {
+        expect_default_timeout = false;
+        UsbBulkConfig manual_cfg = config;
+        manual_cfg.run_event_thread = false;
+        auto manual = UsbBulkDevice::open(manual_cfg).value();
+
+        unsigned manual_reads = 0;
+        std::atomic<bool> manual_avail{true};
+        check(manual.start_reads_borrowed(
+                  [&] {
+                      return manual_avail.load() ? UsbBorrowedBuffer{bytes, 99}
+                                                 : UsbBorrowedBuffer{};
+                  },
+                  [&](const std::error_code& err, UsbBorrowedBuffer buf, size_t len) {
+                      check(buf.token == 99, "bad manual buffer token");
+                      if (err == UsbError::TransferCancelled)
+                      {
+                          check(len == 0, "cancelled manual read must have zero length");
+                          return;
+                      }
+                      check(!err && len == 1, "bad manual read completion");
+                      ++manual_reads;
+                  })
+                  .has_value(),
+              "manual start_reads_borrowed failed");
+        check(reads == 7, "manual start_reads_borrowed must arm immediately");
+
+        auto idle_poll = manual.poll_events(std::chrono::microseconds{0});
+        check(idle_poll.has_value() && !idle_poll.value(), "idle manual poll must return false");
+
+        complete_read();
+        auto rx_poll = manual.poll_events(std::chrono::microseconds{0});
+        check(rx_poll.has_value() && rx_poll.value() && manual_reads == 1 && reads == 8 &&
+                  inline_reads == 3,
+              "manual poll must dispatch RX completion and rearm inline");
+
+        // Pause on next completion, then resume inline.
+        manual_avail.store(false);
+        complete_read();
+        auto paused_poll = manual.poll_events(std::chrono::microseconds{0});
+        check(paused_poll.has_value() && paused_poll.value() && manual_reads == 2 && reads == 8,
+              "paused manual RX must not arm");
+        manual_avail.store(true);
+        manual.resume_reads();
+        check(reads == 9, "manual resume_reads must rearm immediately");
+
+        // Manual write completion via poll_events.
+        bool write_cb_done = false;
+        check(manual
+                  .async_write_borrowed(
+                      std::span(bytes).first(32),
+                      [&](const std::error_code& err, size_t n) {
+                          check(!err && n == 32, "bad manual write result");
+                          write_cb_done = true;
+                      },
+                      {.append_zero_length_packet = true})
+                  .has_value(),
+              "manual async_write_borrowed failed");
+        auto tx_poll = manual.poll_events(std::chrono::microseconds{50});
+        check(tx_poll.has_value() && tx_poll.value() && write_cb_done,
+              "manual poll must dispatch write completion");
+
+        check(manual.stop_reads().has_value(), "manual stop_reads failed");
+        manual.close();
+        expect_default_timeout = true;
+    }
 }
