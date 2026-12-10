@@ -167,7 +167,7 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 | `ASTRIAL_BUILD_TESTS` | `ON` (top-level) | Build and register software tests with CTest |
 | `ASTRIAL_BUILD_HIL` | `OFF` | Build hardware-in-the-loop tests and tools |
 | `ASTRIAL_USB_STATS` | `OFF` | Collect USB transfer statistics counters (`BulkDevice::stats()`) |
-| `ASTRIAL_IO_URING` | `ON` | Auto-detect `liburing` on Linux kernel ≥ 5.15 for ASIO |
+| `ASTRIAL_IO_URING` | `OFF` | Opt-in `liburing` backend on Linux kernel ≥ 5.15 for ASIO |
 | `ASTRIAL_ENABLE_IPO` | `ON` | Enable IPO/LTO for optimized build configurations |
 | `ASTRIAL_READ_BUFFER_SIZE` | `4096` | Internal serial receive buffer size in bytes |
 | `ASTRIAL_INSTALL` | `ON` (top-level) | Generate `cmake --install` and package config rules |

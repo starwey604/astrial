@@ -18,6 +18,7 @@ All notable changes to Astrial are documented in this file.
 - Replaced the single-producer serial write queue with a mutex-protected queue for multi-threaded write safety and removed the `readerwriterqueue` dependency.
 - Made `usb::BulkDevice::stats()` and `usb::Stats` ABI-stable (always declared; `ASTRIAL_USB_STATS` is now a private build option).
 - Consolidated HIL build flags into `ASTRIAL_BUILD_HIL` and organized tests into `tests/{unit,integration,hil}/` (with Zephyr reference firmware under `tests/hil/firmware/zephyr/`).
+- Changed `ASTRIAL_IO_URING` to opt-in (`OFF` by default) so `astrial::serial` has zero external runtime dependencies out of the box and works seamlessly in restricted container/sandbox environments.
 
 ### Fixed
 - `Serial::write()` deadlock detection when called from an I/O callback, moved-from safety across all `Serial` methods, and cross-thread `is_open()` race.

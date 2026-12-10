@@ -167,7 +167,7 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 | `ASTRIAL_BUILD_TESTS` | `ON`（顶层项目） | 构建并向 CTest 注册纯软件测试 |
 | `ASTRIAL_BUILD_HIL` | `OFF` | 构建硬件在环（HIL）测试与基准工具 |
 | `ASTRIAL_USB_STATS` | `OFF` | 启用 USB 传输统计计数器（`BulkDevice::stats()`） |
-| `ASTRIAL_IO_URING` | `ON` | 在 Linux 内核 ≥ 5.15 上自动探测并启用 `liburing` |
+| `ASTRIAL_IO_URING` | `OFF` | 在 Linux 内核 ≥ 5.15 上按需启用 `liburing` 后端 |
 | `ASTRIAL_ENABLE_IPO` | `ON` | 仅为优化构建配置开启 IPO/LTO |
 | `ASTRIAL_READ_BUFFER_SIZE` | `4096` | 串口内部接收缓冲区大小（字节） |
 | `ASTRIAL_INSTALL` | `ON`（顶层项目） | 生成安装与 `find_package` 导出规则 |

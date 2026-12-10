@@ -19,20 +19,20 @@ Cross-platform C++20 host-side device transport library (`astrial::serial` + `as
 ## Build & Test
 
 ```bash
-# Full build (auto-detects libusb)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DASTRIAL_IO_URING=OFF
+# Full build (auto-detects libusb; io_uring is opt-in via -DASTRIAL_IO_URING=ON)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 
 # Strict CI-equivalent verification (USB ON + HIL + warnings as errors)
 cmake -S . -B build-ci -DCMAKE_BUILD_TYPE=Release \
-  -DASTRIAL_ENABLE_USB=ON -DASTRIAL_BUILD_HIL=ON -DASTRIAL_IO_URING=OFF \
+  -DASTRIAL_ENABLE_USB=ON -DASTRIAL_BUILD_HIL=ON \
   -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
 cmake --build build-ci --parallel
 ctest --test-dir build-ci --output-on-failure
 
 # Serial-only build (no libusb)
-cmake -S . -B build-serial -DASTRIAL_ENABLE_USB=OFF -DASTRIAL_IO_URING=OFF
+cmake -S . -B build-serial -DASTRIAL_ENABLE_USB=OFF
 cmake --build build-serial --parallel
 ctest --test-dir build-serial --output-on-failure
 ```
