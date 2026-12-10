@@ -1,18 +1,46 @@
-#ifndef ASTRIAL_TYPES_HPP
-#define ASTRIAL_TYPES_HPP
+/* SPDX-License-Identifier: ISC */
 
+#pragma once
+
+#include <astrial/core/state.hpp>
+#include <type_traits>
 #include <system_error>
 #include <cstdint>
 #include <iosfwd>
 #include <string>
 
-enum class Parity { None, Odd, Even, Mark, Space };
+namespace astrial
+{
+enum class Parity
+{
+    None,
+    Odd,
+    Even,
+    Mark,
+    Space
+};
 
-enum class StopBits { One, OnePointFive, Two };
+enum class StopBits
+{
+    One,
+    OnePointFive,
+    Two
+};
 
-enum class DataBits { Five = 5, Six = 6, Seven = 7, Eight = 8 };
+enum class DataBits
+{
+    Five = 5,
+    Six = 6,
+    Seven = 7,
+    Eight = 8
+};
 
-enum class FlowControl { None, Software, Hardware };
+enum class FlowControl
+{
+    None,
+    Software,
+    Hardware
+};
 
 // Logical asserted states, not TTL voltage levels. Values match QSerialPort's
 // corresponding DB9 signal flags; no Qt dependency is required.
@@ -66,17 +94,16 @@ struct SerialInfo
     std::string manufacturer;
 };
 
-enum class SerialState { Disconnected, Connected, Reconnecting };
+using SerialState = ConnectionState;
 
 std::ostream& operator<<(std::ostream& os, const SerialInfo& info);
-
 
 enum class SerialError
 {
     Success = 0,
     PortNotFound,
     PermissionDenied, // The port may already be in use.
-    InvalidArgument, // For example, an unsupported baud rate.
+    InvalidArgument,  // For example, an unsupported baud rate.
     DeviceDisconnected,
     ParseError,
     ValueOutOfRange,
@@ -87,7 +114,7 @@ enum class SerialError
 
 class SerialErrorCategory : public std::error_category
 {
-public:
+  public:
     const char* name() const noexcept override;
     std::string message(int ev) const override;
 };
@@ -95,10 +122,8 @@ public:
 const std::error_category& get_serial_category();
 
 std::error_code make_error_code(SerialError e);
+} // namespace astrial
 
-template <>
-struct std::is_error_code_enum<SerialError> : std::true_type
+template <> struct std::is_error_code_enum<astrial::SerialError> : std::true_type
 {
 };
-
-#endif //ASTRIAL_TYPES_HPP

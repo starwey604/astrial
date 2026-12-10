@@ -1,0 +1,970 @@
+/* SPDX-License-Identifier: ISC */
+
+#include <astrial/serial/serial.hpp>
+#include <astrial/serial/builder.hpp>
+#include "detail/port_config.hpp"
+#include "detail/serial_control.hpp"
+
+#include <asio.hpp>
+#include <array>
+#include <atomic>
+#include <deque>
+#include <thread>
+#include <future>
+#include <mutex>
+#include <optional>
+#include <type_traits>
+#include <utility>
+
+namespace astrial
+{
+class Serial::Impl
+{
+  public:
+    asio::io_context m_ctx;
+    asio::serial_port m_port;
+    std::string m_port_name;
+    uint32_t m_baud_rate{};
+    Parity m_parity{};
+    StopBits m_stop_bits{};
+    DataBits m_data_bits{DataBits::Eight};
+    FlowControl m_flow_control{FlowControl::None};
+    std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> m_work_guard;
+
+    asio::steady_timer m_reconnect_timer;
+    asio::steady_timer m_pinout_timer;
+    asio::steady_timer m_break_timer;
+    std::mutex m_write_mutex; // command admission vs close/work-guard release
+    std::optional<bool> m_dtr;
+    std::optional<bool> m_rts;
+    bool m_break_enabled{false};
+    bool m_break_pulse_active{false};
+    ControlCallback m_break_callback;
+    uint64_t m_break_generation{};
+    PinoutCallback m_pinout_callback;
+    std::optional<PinoutSignals> m_pinout_baseline;
+    std::chrono::milliseconds m_pinout_interval{20};
+    uint64_t m_pinout_generation{};
+
+    std::mutex m_join_mutex;
+    std::jthread m_thread;
+    std::array<uint8_t, ASTRIAL_READ_BUFFER_LENGTH> m_rx_buffer{};
+
+    struct AsyncWriteReq
+    {
+        std::vector<uint8_t> owned;
+        std::span<const uint8_t> borrowed;
+        WriteCallback callback;
+        size_t offset{};
+        std::span<const uint8_t> bytes() const noexcept
+        {
+            return owned.empty() ? borrowed : std::span<const uint8_t>(owned);
+        }
+    };
+
+    std::deque<AsyncWriteReq> m_write_queue;     // guarded by m_write_mutex
+    std::optional<AsyncWriteReq> m_active_write; // I/O thread only
+
+    std::function<void(std::span<const uint8_t>)> m_data_callback;
+    ReadBufferProvider m_read_buffer_provider;
+    ReadCallback m_read_callback;
+    std::function<void(const asio::error_code& code)> m_disconnect_callback;
+    std::function<void()> m_reconnect_callback;
+
+    enum class ReadMode
+    {
+        None,
+        Buffered,
+        Borrowed
+    };
+    ReadMode m_read_mode{ReadMode::None};
+    bool m_read_started{false};
+    bool m_read_paused{false};
+    bool m_auto_reconnect{true};
+    std::chrono::milliseconds m_reconnect_interval{std::chrono::seconds(2)};
+    std::atomic<SerialState> m_state{SerialState::Disconnected};
+    std::atomic<bool> m_is_closed_by_user{false};
+
+    Impl()
+        : m_ctx(1), m_port(m_ctx), m_reconnect_timer(m_ctx), m_pinout_timer(m_ctx),
+          m_break_timer(m_ctx)
+    {
+    }
+
+    ~Impl() { close(); }
+
+    void drain_all_writes(const std::error_code& ec)
+    {
+        std::deque<AsyncWriteReq> pending;
+        {
+            std::lock_guard lock(m_write_mutex);
+            pending.swap(m_write_queue);
+        }
+        for (auto& req : pending)
+            if (req.callback)
+                req.callback(ec, 0);
+    }
+
+    void close_on_context()
+    {
+        m_state.store(ConnectionState::Closed);
+        m_reconnect_timer.cancel();
+        auto break_callback = stop_controls();
+
+        if (m_port.is_open())
+        {
+            asio::error_code ec;
+            m_port.cancel(ec);
+            m_port.close(ec);
+        }
+
+        if (!m_active_write)
+        {
+            drain_all_writes(asio::error::operation_aborted);
+        }
+        if (break_callback)
+            break_callback(asio::error::operation_aborted);
+    }
+
+    void close()
+    {
+        const bool on_context = m_ctx.get_executor().running_in_this_thread();
+        bool close_inline = false;
+        {
+            std::lock_guard lock(m_write_mutex);
+            const bool first_close = !m_is_closed_by_user.exchange(true, std::memory_order_acq_rel);
+            if (first_close)
+            {
+                if (on_context || !m_thread.joinable())
+                    close_inline = true;
+                else
+                    asio::post(m_ctx, [this] { close_on_context(); });
+            }
+            m_work_guard.reset();
+        }
+        if (close_inline)
+            close_on_context();
+        if (!on_context)
+        {
+            std::lock_guard lock(m_join_mutex);
+            if (m_thread.joinable())
+                m_thread.join();
+        }
+    }
+
+    void handle_disconnection(const std::error_code& ec)
+    {
+        // filter error
+        if (ec == asio::error::operation_aborted)
+        {
+            // Port was intentionally closed (e.g. Serial::close()): do not
+            // notify or attempt reconnect.
+            return;
+        }
+
+        // Ignore re-entrant notifications: a physical unplug can surface on
+        // both the read and an in-flight write completion, and we only want a
+        // single on_disconnect / reconnect sequence.
+        if (m_state.load(std::memory_order_acquire) != SerialState::Connected)
+        {
+            return;
+        }
+
+        // Cancel control work before closing; callbacks see the disconnected
+        // state, and no BREAK or sampled baseline leaks into a new connection.
+        auto break_callback = stop_controls();
+        // shutdown port first
+        asio::error_code close_ec;
+        m_port.close(close_ec);
+        m_read_started = false;
+        m_state.store(SerialState::Disconnected, std::memory_order_release);
+
+        drain_all_writes(ec);
+        if (break_callback)
+            break_callback(ec);
+        // notifying user
+        if (m_disconnect_callback)
+        {
+            m_disconnect_callback(ec);
+        }
+
+        // reconnect if needed
+        if (m_auto_reconnect && !m_is_closed_by_user.load(std::memory_order_acquire))
+        {
+            m_state.store(SerialState::Reconnecting, std::memory_order_release);
+            schedule_reconnect();
+        }
+    }
+
+    void schedule_reconnect()
+    {
+        if (m_is_closed_by_user)
+            return;
+
+        m_reconnect_timer.expires_after(m_reconnect_interval);
+        m_reconnect_timer.async_wait(
+            [this](const asio::error_code& timer_ec)
+            {
+                if (timer_ec) // timer was canceled, exiting
+                {
+                    return;
+                }
+
+                // try re-opening port
+                auto result = detail::try_configure_port(m_port, m_port_name, m_baud_rate, m_parity,
+                                                         m_stop_bits, m_data_bits, m_flow_control);
+                if (result)
+                    result = restore_modem_outputs();
+                if (!result)
+                {
+                    asio::error_code ignored;
+                    m_port.close(ignored);
+                    schedule_reconnect();
+                    return;
+                }
+                m_state.store(SerialState::Connected, std::memory_order_release);
+                start_read_loop();
+                start_write_loop();
+                restart_pinout_monitor();
+                if (!m_is_closed_by_user && m_reconnect_callback)
+                    m_reconnect_callback();
+            });
+    }
+
+    void start_read_loop()
+    {
+        if (m_read_started || !m_port.is_open())
+            return;
+
+        if (m_read_mode == ReadMode::Borrowed)
+        {
+            if (!m_read_buffer_provider || !m_read_callback)
+                return;
+
+            auto buffer = m_read_buffer_provider();
+            if (buffer.empty())
+            {
+                m_read_paused = true;
+                return;
+            }
+
+            m_read_paused = false;
+            m_read_started = true;
+            auto completion = m_read_callback;
+            m_port.async_read_some(asio::buffer(buffer.data(), buffer.size()),
+                                   [this, completion = std::move(completion)](
+                                       const asio::error_code& ec, std::size_t bytes)
+                                   {
+                                       m_read_started = false;
+                                       completion(ec, bytes);
+
+                                       if (!ec || ec == asio::error::interrupted)
+                                       {
+                                           start_read_loop();
+                                           return;
+                                       }
+
+                                       if (ec == asio::error::operation_aborted &&
+                                           m_is_closed_by_user.load(std::memory_order_acquire))
+                                       {
+                                           return;
+                                       }
+                                       handle_disconnection(ec);
+                                   });
+            return;
+        }
+
+        if (m_read_mode != ReadMode::Buffered || !m_data_callback)
+            return;
+        m_read_started = true;
+
+        struct Reader
+        {
+            Impl& impl;
+
+            void operator()(const asio::error_code& ec, std::size_t bytes)
+            {
+                impl.m_read_started = false;
+                if (!ec)
+                {
+                    if (bytes > 0 && impl.m_data_callback)
+                    {
+                        impl.m_data_callback(
+                            std::span<const uint8_t>(impl.m_rx_buffer.data(), bytes));
+                    }
+                    impl.start_read_loop();
+                }
+                else if (ec == asio::error::interrupted)
+                {
+                    impl.start_read_loop();
+                }
+                else
+                {
+                    if (ec == asio::error::operation_aborted &&
+                        impl.m_is_closed_by_user.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    impl.handle_disconnection(ec);
+                }
+            }
+        };
+        m_port.async_read_some(asio::buffer(m_rx_buffer), Reader{*this});
+    }
+
+    void enqueue_write(AsyncWriteReq req)
+    {
+        {
+            // Admission and work-guard release share a lock: a successful enqueue
+            // always has a live executor to either complete it or cancel it.
+            std::lock_guard lock(m_write_mutex);
+            if (!m_is_closed_by_user && m_state == ConnectionState::Connected)
+            {
+                const bool wake = m_write_queue.empty();
+                m_write_queue.push_back(std::move(req));
+                if (wake)
+                    asio::post(m_ctx, [this] { start_write_loop(); });
+                return;
+            }
+        }
+        if (req.callback)
+            req.callback(SerialError::DeviceDisconnected, 0);
+    }
+
+    void start_write_loop()
+    {
+        if (m_active_write)
+            return;
+        {
+            std::lock_guard lock(m_write_mutex);
+            if (m_write_queue.empty() || m_is_closed_by_user ||
+                m_state != ConnectionState::Connected)
+                return;
+            m_active_write.emplace(std::move(m_write_queue.front()));
+            m_write_queue.pop_front();
+        }
+        submit_active_write();
+    }
+
+    void submit_active_write()
+    {
+        const auto bytes = m_active_write->bytes().subspan(m_active_write->offset);
+        asio::async_write(m_port, asio::buffer(bytes.data(), bytes.size()),
+                          [this](const asio::error_code& ec, std::size_t transferred)
+                          {
+                              m_active_write->offset += transferred;
+                              if (ec == asio::error::interrupted && !m_is_closed_by_user &&
+                                  m_port.is_open())
+                              {
+                                  submit_active_write();
+                                  return;
+                              }
+                              auto finished = std::move(*m_active_write);
+                              m_active_write.reset();
+                              if (finished.callback)
+                                  finished.callback(ec, finished.offset);
+                              if (ec)
+                              {
+                                  handle_disconnection(ec);
+                                  drain_all_writes(ec);
+                              }
+                              else if (m_is_closed_by_user)
+                                  drain_all_writes(asio::error::operation_aborted);
+                              else
+                                  start_write_loop();
+                          });
+    }
+
+    tl::expected<void, std::error_code> write(std::span<const uint8_t> data,
+                                              std::optional<std::chrono::milliseconds> timeout)
+    {
+        if (m_ctx.get_executor().running_in_this_thread())
+            return tl::make_unexpected(
+                std::make_error_code(std::errc::resource_deadlock_would_occur));
+        auto completion = std::make_shared<std::promise<std::error_code>>();
+        auto future = completion->get_future();
+        enqueue_write({{data.begin(), data.end()},
+                       {},
+                       [completion](auto error, auto) { completion->set_value(error); }});
+        if (timeout && future.wait_for(*timeout) != std::future_status::ready)
+            return tl::make_unexpected(make_error_code(SerialError::WriteTimeout));
+        if (auto error = future.get())
+            return tl::make_unexpected(error);
+        return {};
+    }
+
+    // Admit commands before the work guard can be released. All accepted
+    // commands complete even when another thread starts close concurrently.
+    template <typename Task> auto run_on_context(Task task) -> std::invoke_result_t<Task>
+    {
+        using Result = std::invoke_result_t<Task>;
+        if (m_ctx.get_executor().running_in_this_thread())
+        {
+            if (m_is_closed_by_user)
+                return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+            return task();
+        }
+        auto completion = std::make_shared<std::promise<Result>>();
+        auto future = completion->get_future();
+        {
+            std::lock_guard lock(m_write_mutex);
+            if (m_is_closed_by_user || !m_thread.joinable())
+                return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+            asio::post(m_ctx, [task = std::move(task), completion]() mutable
+                       { completion->set_value(task()); });
+        }
+        return future.get();
+    }
+
+    tl::expected<void, std::error_code> restore_modem_outputs()
+    {
+        if (m_dtr)
+        {
+            auto result = detail::set_modem_output(m_port, true, *m_dtr);
+            if (!result)
+                return result;
+        }
+        if (m_rts && m_flow_control != FlowControl::Hardware)
+            return detail::set_modem_output(m_port, false, *m_rts);
+        return {};
+    }
+
+    tl::expected<void, std::error_code> apply_modem_output(bool dtr, bool asserted)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        if (!dtr && m_flow_control == FlowControl::Hardware)
+            return tl::make_unexpected(make_error_code(SerialError::UnsupportedOperation));
+        auto result = detail::set_modem_output(m_port, dtr, asserted);
+        if (result)
+            (dtr ? m_dtr : m_rts) = asserted;
+        return result;
+    }
+
+    tl::expected<PinoutSignals, std::error_code> read_pinout()
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        return detail::read_pinout(m_port);
+    }
+
+    tl::expected<void, std::error_code> apply_break(bool enabled)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        if (m_break_pulse_active)
+            return tl::make_unexpected(std::make_error_code(std::errc::operation_in_progress));
+        auto result = detail::set_break(m_port, enabled);
+        if (result)
+            m_break_enabled = enabled;
+        return result;
+    }
+
+    void start_break_pulse(std::chrono::milliseconds duration, ControlCallback callback)
+    {
+        auto reject = [&](const std::error_code& error)
+        {
+            if (callback)
+                callback(error);
+        };
+        if (m_is_closed_by_user || !m_port.is_open())
+        {
+            reject(make_error_code(SerialError::DeviceDisconnected));
+            return;
+        }
+        if (duration.count() <= 0)
+        {
+            reject(make_error_code(SerialError::InvalidArgument));
+            return;
+        }
+        if (m_break_enabled || m_break_pulse_active)
+        {
+            reject(std::make_error_code(std::errc::operation_in_progress));
+            return;
+        }
+        auto result = detail::set_break(m_port, true);
+        if (!result)
+        {
+            reject(result.error());
+            return;
+        }
+        m_break_enabled = true;
+        m_break_pulse_active = true;
+        m_break_callback = std::move(callback);
+        const auto generation = ++m_break_generation;
+        m_break_timer.expires_after(duration);
+        m_break_timer.async_wait(
+            [this, generation](const asio::error_code& error)
+            {
+                if (error || generation != m_break_generation)
+                    return;
+                auto result = detail::set_break(m_port, false);
+                if (result)
+                    m_break_enabled = false;
+                m_break_pulse_active = false;
+                auto callback = std::exchange(m_break_callback, {});
+                if (callback)
+                    callback(result ? std::error_code{} : result.error());
+            });
+    }
+
+    ControlCallback stop_controls()
+    {
+        ++m_pinout_generation;
+        m_pinout_timer.cancel();
+        m_pinout_baseline.reset();
+        ++m_break_generation;
+        m_break_timer.cancel();
+        if (m_break_enabled && m_port.is_open())
+            (void)detail::set_break(m_port, false);
+        m_break_enabled = false;
+        m_break_pulse_active = false;
+        return std::exchange(m_break_callback, {});
+    }
+
+    void schedule_pinout_poll()
+    {
+        if (!m_pinout_callback || !m_port.is_open() || m_is_closed_by_user)
+            return;
+        const auto generation = m_pinout_generation;
+        m_pinout_timer.expires_after(m_pinout_interval);
+        m_pinout_timer.async_wait(
+            [this, generation](const asio::error_code& error)
+            {
+                if (error || generation != m_pinout_generation || m_is_closed_by_user)
+                    return;
+                auto result = read_pinout();
+                auto callback = m_pinout_callback; // callback may unregister itself
+                if (!result)
+                {
+                    m_pinout_baseline.reset();
+                    if (callback)
+                        callback(result.error(), PinoutSignals::None);
+                    return;
+                }
+                const bool changed = m_pinout_baseline && *m_pinout_baseline != *result;
+                m_pinout_baseline = *result;
+                if (changed && callback)
+                    callback({}, *result);
+                if (generation == m_pinout_generation)
+                    schedule_pinout_poll();
+            });
+    }
+
+    void restart_pinout_monitor()
+    {
+        if (!m_pinout_callback)
+            return;
+        auto result = read_pinout();
+        if (!result)
+        {
+            auto callback = m_pinout_callback;
+            callback(result.error(), PinoutSignals::None);
+            return;
+        }
+        m_pinout_baseline = *result;
+        schedule_pinout_poll();
+    }
+
+    tl::expected<void, std::error_code> configure_pinout_monitor(PinoutCallback callback,
+                                                                 std::chrono::milliseconds interval)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        std::optional<PinoutSignals> baseline;
+        if (callback)
+        {
+            if (interval.count() <= 0)
+                return tl::make_unexpected(make_error_code(SerialError::InvalidArgument));
+            auto result = read_pinout();
+            if (!result)
+                return tl::make_unexpected(result.error());
+            baseline = *result;
+        }
+        ++m_pinout_generation;
+        m_pinout_timer.cancel();
+        m_pinout_callback = std::move(callback);
+        m_pinout_baseline = baseline;
+        m_pinout_interval = interval;
+        schedule_pinout_poll();
+        return {};
+    }
+
+    tl::expected<void, std::error_code> apply_baud_rate(uint32_t rate)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        auto result = detail::set_baud_rate(m_port, rate);
+        if (result)
+            m_baud_rate = rate;
+        return result;
+    }
+
+    tl::expected<void, std::error_code> apply_parity(Parity parity)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        auto result = detail::set_parity(m_port, parity);
+        if (result)
+            m_parity = parity;
+        return result;
+    }
+
+    tl::expected<void, std::error_code> apply_stop_bits(StopBits stop_bits)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        auto result = detail::set_stop_bits(m_port, stop_bits);
+        if (result)
+            m_stop_bits = stop_bits;
+        return result;
+    }
+
+    tl::expected<void, std::error_code> apply_data_bits(DataBits data_bits)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        auto result = detail::set_data_bits(m_port, data_bits);
+        if (result)
+            m_data_bits = data_bits;
+        return result;
+    }
+
+    tl::expected<void, std::error_code> apply_flow_control(FlowControl flow_control)
+    {
+        if (!m_port.is_open())
+            return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+        auto result = detail::set_flow_control(m_port, flow_control, m_rts);
+        if (result)
+        {
+            m_flow_control = flow_control;
+            if (flow_control == FlowControl::Hardware)
+                m_rts.reset();
+        }
+        return result;
+    }
+};
+
+tl::expected<Serial, std::error_code> SerialBuilder::open_configured(std::string_view name) const
+{
+    Serial serial;
+    auto& impl = *serial.m_impl;
+
+    auto result = detail::try_configure_port(impl.m_port, name, m_rate, m_parity, m_stop_bits,
+                                             m_data_bits, m_flow_control);
+    if (!result)
+        return tl::make_unexpected(result.error());
+
+    impl.m_port_name = name;
+    impl.m_baud_rate = m_rate;
+    impl.m_parity = m_parity;
+    impl.m_stop_bits = m_stop_bits;
+    impl.m_data_bits = m_data_bits;
+    impl.m_flow_control = m_flow_control;
+    impl.m_dtr = m_dtr;
+    impl.m_rts = m_rts;
+    result = impl.restore_modem_outputs();
+    if (!result)
+        return tl::make_unexpected(result.error());
+    impl.m_auto_reconnect = m_auto_reconnect;
+    impl.m_reconnect_interval = m_reconnect_interval;
+
+    // background thread setup
+    impl.m_work_guard =
+        std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
+            impl.m_ctx.get_executor());
+    impl.m_state.store(SerialState::Connected, std::memory_order_release);
+    impl.m_thread = std::jthread(
+        [&impl]
+        {
+#ifdef _WIN32
+            ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+            impl.m_ctx.run();
+        });
+
+    return serial;
+}
+
+Serial::~Serial() = default;
+Serial::Serial(Serial&&) noexcept = default;
+Serial& Serial::operator=(Serial&&) noexcept = default;
+
+bool Serial::is_open() const noexcept { return state() == SerialState::Connected; }
+
+SerialState Serial::state() const noexcept
+{
+    return m_impl && !m_impl->m_is_closed_by_user ? m_impl->m_state.load()
+                                                  : ConnectionState::Closed;
+}
+
+tl::expected<void, std::error_code> Serial::set_baud_rate(const uint32_t rate)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return impl->run_on_context([impl, rate] { return impl->apply_baud_rate(rate); });
+}
+
+tl::expected<void, std::error_code> Serial::set_parity(const Parity parity)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return impl->run_on_context([impl, parity] { return impl->apply_parity(parity); });
+}
+
+tl::expected<void, std::error_code> Serial::set_stop_bits(const StopBits stop_bits)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return impl->run_on_context([impl, stop_bits] { return impl->apply_stop_bits(stop_bits); });
+}
+
+tl::expected<void, std::error_code> Serial::set_data_bits(const DataBits data_bits)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return impl->run_on_context([impl, data_bits] { return impl->apply_data_bits(data_bits); });
+}
+
+tl::expected<void, std::error_code> Serial::set_flow_control(const FlowControl flow_control)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return impl->run_on_context([impl, flow_control]
+                                  { return impl->apply_flow_control(flow_control); });
+}
+
+void Serial::on_data(std::function<void(std::span<const uint8_t>)> callback)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return;
+    asio::post(impl->m_ctx,
+               [impl, cb = std::move(callback)]() mutable
+               {
+                   if (impl->m_read_mode == Impl::ReadMode::Borrowed)
+                       return;
+                   impl->m_read_mode = Impl::ReadMode::Buffered;
+                   impl->m_data_callback = std::move(cb);
+                   impl->start_read_loop();
+               });
+}
+
+void Serial::on_data_borrowed(ReadBufferProvider provider, ReadCallback callback)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return;
+    asio::post(impl->m_ctx,
+               [impl, provider = std::move(provider), callback = std::move(callback)]() mutable
+               {
+                   if (impl->m_read_mode == Impl::ReadMode::Buffered)
+                   {
+                       if (callback)
+                       {
+                           callback(make_error_code(SerialError::InvalidArgument), 0);
+                       }
+                       return;
+                   }
+                   impl->m_read_mode = Impl::ReadMode::Borrowed;
+                   impl->m_read_buffer_provider = std::move(provider);
+                   impl->m_read_callback = std::move(callback);
+                   impl->start_read_loop();
+               });
+}
+
+void Serial::resume_read()
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return;
+    asio::post(impl->m_ctx,
+               [impl]
+               {
+                   if (impl->m_read_mode == Impl::ReadMode::Borrowed && impl->m_read_paused)
+                   {
+                       impl->start_read_loop();
+                   }
+               });
+}
+
+tl::expected<void, std::error_code> Serial::write(std::span<const uint8_t> data)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return m_impl->write(data, std::nullopt);
+}
+
+tl::expected<void, std::error_code> Serial::write(std::span<const uint8_t> data,
+                                                  std::chrono::milliseconds timeout)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    return m_impl->write(data, timeout);
+}
+
+void Serial::async_write(std::span<const uint8_t> data, WriteCallback callback)
+{
+    if (m_impl)
+        m_impl->enqueue_write({{data.begin(), data.end()}, {}, std::move(callback)});
+    else if (callback)
+        callback(SerialError::DeviceDisconnected, 0);
+}
+
+void Serial::async_write_borrowed(std::span<const uint8_t> data, WriteCallback callback)
+{
+    if (m_impl)
+        m_impl->enqueue_write({{}, data, std::move(callback)});
+    else if (callback)
+        callback(SerialError::DeviceDisconnected, 0);
+}
+
+void Serial::close()
+{
+    if (m_impl)
+        m_impl->close();
+}
+
+void Serial::on_disconnect(std::function<void(const std::error_code&)> callback)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return;
+    asio::post(impl->m_ctx, [impl, cb = std::move(callback)]() mutable
+               { impl->m_disconnect_callback = std::move(cb); });
+}
+
+void Serial::on_reconnect(std::function<void()> callback)
+{
+    auto* impl = m_impl.get();
+    if (!impl)
+        return;
+    asio::post(impl->m_ctx, [impl, cb = std::move(callback)]() mutable
+               { impl->m_reconnect_callback = std::move(cb); });
+}
+
+Serial::Serial() : m_impl(std::make_unique<Impl>()) {}
+
+tl::expected<void, std::error_code> Serial::set_data_terminal_ready(bool asserted)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context([impl, asserted]
+                                { return impl->apply_modem_output(true, asserted); });
+}
+
+tl::expected<void, std::error_code> Serial::set_request_to_send(bool asserted)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context([impl, asserted]
+                                { return impl->apply_modem_output(false, asserted); });
+}
+
+tl::expected<PinoutSignals, std::error_code> Serial::pinout_signals()
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context([impl] { return impl->read_pinout(); });
+}
+
+tl::expected<bool, std::error_code> Serial::is_data_terminal_ready()
+{
+    return pinout_signals().map([](PinoutSignals signals)
+                                { return has_signal(signals, PinoutSignals::DataTerminalReady); });
+}
+
+tl::expected<bool, std::error_code> Serial::is_request_to_send()
+{
+    return pinout_signals().map([](PinoutSignals signals)
+                                { return has_signal(signals, PinoutSignals::RequestToSend); });
+}
+
+tl::expected<void, std::error_code> Serial::set_break_enabled(bool enabled)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context([impl, enabled] { return impl->apply_break(enabled); });
+}
+
+tl::expected<bool, std::error_code> Serial::is_break_enabled()
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context(
+        [impl]() -> tl::expected<bool, std::error_code>
+        {
+            if (!impl->m_port.is_open())
+                return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+            return impl->m_break_enabled;
+        });
+}
+
+void Serial::async_send_break(std::chrono::milliseconds duration, ControlCallback callback)
+{
+    auto* impl = m_impl.get();
+    if (impl)
+    {
+        std::lock_guard lock(impl->m_write_mutex);
+        if (!impl->m_is_closed_by_user && impl->m_thread.joinable())
+        {
+            asio::post(impl->m_ctx, [impl, duration, callback = std::move(callback)]() mutable
+                       { impl->start_break_pulse(duration, std::move(callback)); });
+            return;
+        }
+    }
+    if (callback)
+        callback(make_error_code(SerialError::DeviceDisconnected));
+}
+
+tl::expected<void, std::error_code> Serial::send_break(std::chrono::milliseconds duration)
+{
+    if (!m_impl || m_impl->m_is_closed_by_user)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    if (m_impl->m_ctx.get_executor().running_in_this_thread())
+        return tl::make_unexpected(std::make_error_code(std::errc::resource_deadlock_would_occur));
+    auto completion = std::make_shared<std::promise<std::error_code>>();
+    auto future = completion->get_future();
+    async_send_break(duration,
+                     [completion](const std::error_code& error) { completion->set_value(error); });
+    const auto error = future.get();
+    if (error)
+        return tl::make_unexpected(error);
+    return {};
+}
+
+tl::expected<void, std::error_code> Serial::on_pinout_changed(PinoutCallback callback,
+                                                              std::chrono::milliseconds interval)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context(
+        [impl, callback = std::move(callback), interval]() mutable
+        { return impl->configure_pinout_monitor(std::move(callback), interval); });
+}
+
+tl::expected<SerialLineErrorCounters, std::error_code> Serial::line_error_counters()
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+    auto* impl = m_impl.get();
+    return impl->run_on_context(
+        [impl]() -> tl::expected<SerialLineErrorCounters, std::error_code>
+        {
+            if (!impl->m_port.is_open())
+                return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+            return detail::read_line_errors(impl->m_port);
+        });
+}
+} // namespace astrial

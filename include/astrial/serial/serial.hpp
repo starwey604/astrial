@@ -1,5 +1,6 @@
-#ifndef ASTRIAL_SERIAL_HPP
-#define ASTRIAL_SERIAL_HPP
+/* SPDX-License-Identifier: ISC */
+
+#pragma once
 
 #include <chrono>
 #include <cstdint>
@@ -11,11 +12,13 @@
 
 #include <tl/expected.hpp>
 
-#include "SerialBuilder.hpp"
+#include "builder.hpp"
 
+namespace astrial
+{
 class Serial
 {
-public:
+  public:
     friend class SerialBuilder;
 
     static SerialBuilder builder();
@@ -24,7 +27,7 @@ public:
     // True while the port is open and connected. During automatic reconnect the
     // transport is closed, so is_open() is false and state() is Reconnecting.
     [[nodiscard]] bool is_open() const noexcept;
-    [[nodiscard]] SerialState state() const noexcept;
+    [[nodiscard]] ConnectionState state() const noexcept;
 
     // Runtime reconfiguration. Applied on the I/O thread while the port is
     // open, and stored so an automatic reconnect reopens with the new settings.
@@ -59,8 +62,8 @@ public:
     void async_send_break(std::chrono::milliseconds duration, ControlCallback callback);
     // Blocks the caller, not the I/O thread. From an I/O callback this returns
     // resource_deadlock_would_occur; use async_send_break() there instead.
-    tl::expected<void, std::error_code> send_break(
-        std::chrono::milliseconds duration = std::chrono::milliseconds(250));
+    tl::expected<void, std::error_code>
+    send_break(std::chrono::milliseconds duration = std::chrono::milliseconds(250));
 
     using PinoutCallback = std::function<void(const std::error_code&, PinoutSignals)>;
     // Opt-in sampled changes, not edge capture: pulses shorter than interval
@@ -68,9 +71,9 @@ public:
     // Callbacks execute on the I/O thread. An empty callback disables polling.
     // A query error is delivered once and stops polling until reconnect or
     // re-registration. Monitoring resumes with a new baseline on reconnect.
-    tl::expected<void, std::error_code> on_pinout_changed(
-        PinoutCallback callback,
-        std::chrono::milliseconds interval = std::chrono::milliseconds(20));
+    tl::expected<void, std::error_code>
+    on_pinout_changed(PinoutCallback callback,
+                      std::chrono::milliseconds interval = std::chrono::milliseconds(20));
 
     // No synthesized counters: returns UnsupportedOperation if unavailable.
     tl::expected<SerialLineErrorCounters, std::error_code> line_error_counters();
@@ -95,7 +98,8 @@ public:
     void resume_read();
 
     tl::expected<void, std::error_code> write(std::span<const uint8_t> data);
-    tl::expected<void, std::error_code> write(std::span<const uint8_t> data, std::chrono::milliseconds timeout);
+    tl::expected<void, std::error_code> write(std::span<const uint8_t> data,
+                                              std::chrono::milliseconds timeout);
 
     using WriteCallback = std::function<void(const std::error_code&, std::size_t)>;
     void async_write(std::span<const uint8_t> data, WriteCallback callback);
@@ -109,10 +113,9 @@ public:
     void on_disconnect(std::function<void(const std::error_code&)> callback);
     void on_reconnect(std::function<void()> callback);
 
-private:
+  private:
     Serial();
     class Impl;
     std::unique_ptr<Impl> m_impl;
 };
-
-#endif //ASTRIAL_SERIAL_HPP
+} // namespace astrial

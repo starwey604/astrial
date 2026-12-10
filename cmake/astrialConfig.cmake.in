@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: ISC
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+if(NOT WIN32)
+    find_dependency(Threads)
+endif()
+if(@ASTRIAL_USB_ENABLED@)
+    # Function scope restores the consumer's module path even if discovery fails early.
+    function(_astrial_find_libusb)
+        list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
+        find_dependency(LibUSB 1.0)
+        set(_astrial_has_libusb TRUE PARENT_SCOPE)
+    endfunction()
+    set(_astrial_has_libusb FALSE)
+    _astrial_find_libusb()
+    if(NOT _astrial_has_libusb)
+        set(astrial_FOUND FALSE)
+        set(astrial_NOT_FOUND_MESSAGE "The installed Astrial USB transport requires LibUSB 1.0")
+        return()
+    endif()
+    unset(_astrial_has_libusb)
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/astrialTargets.cmake")
+check_required_components(astrial)

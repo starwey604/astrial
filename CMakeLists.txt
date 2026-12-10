@@ -1,165 +1,148 @@
+# SPDX-License-Identifier: ISC
+
 cmake_minimum_required(VERSION 3.22)
-project(astrial)
+project(astrial VERSION 0.1.0 LANGUAGES CXX)
 
-list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
-
-set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 if(PROJECT_IS_TOP_LEVEL)
     include(CTest)
-    set(_ASTRIAL_BUILD_TESTS_DEFAULT "${BUILD_TESTING}")
+    set(_astrial_tests_default "${BUILD_TESTING}")
 else()
-    set(_ASTRIAL_BUILD_TESTS_DEFAULT OFF)
+    set(_astrial_tests_default OFF)
 endif()
 
-set(_ASTRIAL_BUILD_EXAMPLES_DEFAULT "${PROJECT_IS_TOP_LEVEL}")
-if(DEFINED BUILD_EXAMPLE AND NOT DEFINED ASTRIAL_BUILD_EXAMPLES)
-    set(_ASTRIAL_BUILD_EXAMPLES_DEFAULT "${BUILD_EXAMPLE}")
+option(ASTRIAL_BUILD_EXAMPLES "Build examples" ${PROJECT_IS_TOP_LEVEL})
+option(ASTRIAL_BUILD_TESTS "Build tests" ${_astrial_tests_default})
+option(ASTRIAL_BUILD_HIL "Build hardware-in-the-loop tests and tools" OFF)
+option(ASTRIAL_ENABLE_IPO "Use IPO for optimized builds when available" ON)
+option(ASTRIAL_IO_URING "Use io_uring when available on Linux" ON)
+option(ASTRIAL_USB_STATS "Collect USB transfer counters" OFF)
+option(ASTRIAL_INSTALL "Generate installation and package rules" ${PROJECT_IS_TOP_LEVEL})
+set(ASTRIAL_READ_BUFFER_SIZE "4096" CACHE STRING "Serial receive buffer size in bytes")
+set(ASTRIAL_ENABLE_USB "AUTO" CACHE STRING "Build the USB transport: AUTO, ON or OFF")
+set_property(CACHE ASTRIAL_ENABLE_USB PROPERTY STRINGS AUTO ON OFF)
+string(TOUPPER "${ASTRIAL_ENABLE_USB}" _astrial_usb_mode)
+set(ASTRIAL_USB_ENABLED OFF)
+if(_astrial_usb_mode STREQUAL "AUTO")
+    find_package(LibUSB 1.0 QUIET)
+    if(LibUSB_FOUND)
+        set(ASTRIAL_USB_ENABLED ON)
+    else()
+        message(STATUS "Astrial: libusb not found; building serial only")
+    endif()
+elseif(_astrial_usb_mode STREQUAL "ON")
+    find_package(LibUSB 1.0 REQUIRED)
+    set(ASTRIAL_USB_ENABLED ON)
+elseif(NOT _astrial_usb_mode STREQUAL "OFF")
+    message(FATAL_ERROR "ASTRIAL_ENABLE_USB must be AUTO, ON or OFF")
 endif()
 
-option(ASTRIAL_BUILD_EXAMPLES "Build Astrial examples"
-    "${_ASTRIAL_BUILD_EXAMPLES_DEFAULT}")
-option(ASTRIAL_BUILD_TESTS "Build Astrial tests"
-    "${_ASTRIAL_BUILD_TESTS_DEFAULT}")
-option(ASTRIAL_ENABLE_IPO "Enable IPO for optimized Astrial configurations" ON)
-option(ASTRIAL_IO_URING "Try enabling io_uring backend for Astrial library" ON)
-option(ASTRIAL_BUILD_USB "Build the optional libusb bulk transport" OFF)
-option(ASTRIAL_BUILD_USB_HIL
-    "Build physical USB HIL tools (not registered with CTest)" OFF)
-option(ASTRIAL_BUILD_HIL_TESTS
-    "Build and register CTest entries that need physical serial/USB hardware; they skip when the fixture is absent" OFF)
-option(ASTRIAL_USB_STATS
-    "Expose USB bulk transfer statistics counters for performance analysis" OFF)
-set(ASTRIAL_USB_READ_QUEUE_DEPTH "8" CACHE STRING
-    "Default number of in-flight USB bulk IN transfers (1..32)")
-
-if(ASTRIAL_BUILD_USB_HIL AND NOT ASTRIAL_BUILD_USB)
-    message(FATAL_ERROR "ASTRIAL_BUILD_USB_HIL requires ASTRIAL_BUILD_USB=ON")
-endif()
-
-if(ASTRIAL_BUILD_HIL_TESTS AND NOT ASTRIAL_BUILD_TESTS)
-    message(FATAL_ERROR "ASTRIAL_BUILD_HIL_TESTS requires ASTRIAL_BUILD_TESTS=ON")
-endif()
-
-if(ASTRIAL_BUILD_TESTS)
-    enable_testing()
-endif()
-
-set(_ASTRIAL_IPO_SUPPORTED OFF)
 if(ASTRIAL_ENABLE_IPO)
     include(CheckIPOSupported)
-    check_ipo_supported(RESULT _ASTRIAL_IPO_SUPPORTED
-        OUTPUT _ASTRIAL_IPO_ERROR LANGUAGES CXX)
-    if(NOT _ASTRIAL_IPO_SUPPORTED)
-        message(WARNING "Astrial IPO is unavailable: ${_ASTRIAL_IPO_ERROR}")
-    endif()
+    check_ipo_supported(RESULT _astrial_ipo LANGUAGES CXX)
 endif()
+function(astrial_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /utf-8)
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
 
-function(_astrial_configure_ipo target)
-    # Never inherit a parent project's global IPO setting into Debug builds.
-    set_property(TARGET "${target}" PROPERTY
-        INTERPROCEDURAL_OPTIMIZATION OFF)
-    if(_ASTRIAL_IPO_SUPPORTED)
-        set_property(TARGET "${target}" PROPERTY
-            INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-        set_property(TARGET "${target}" PROPERTY
-            INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
-        set_property(TARGET "${target}" PROPERTY
-            INTERPROCEDURAL_OPTIMIZATION_MINSIZEREL ON)
+function(astrial_configure_library target)
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON
+        WINDOWS_EXPORT_ALL_SYMBOLS ON INTERPROCEDURAL_OPTIMIZATION OFF)
+    if(_astrial_ipo)
+        foreach(config RELEASE RELWITHDEBINFO MINSIZEREL)
+            set_property(TARGET ${target} PROPERTY INTERPROCEDURAL_OPTIMIZATION_${config} ON)
+        endforeach()
+    endif()
+    astrial_enable_warnings(${target})
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE _WIN32_WINNT=0x0601 WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
 endfunction()
 
 add_subdirectory(3rdparty)
+add_library(astrial_core INTERFACE)
+add_library(astrial::core ALIAS astrial_core)
+set_target_properties(astrial_core PROPERTIES EXPORT_NAME core)
+target_include_directories(astrial_core INTERFACE
+    "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+    "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
+target_compile_features(astrial_core INTERFACE cxx_std_20)
+target_link_libraries(astrial_core INTERFACE tl-expected)
 
-add_library(astrial
-        src/astrial.cpp
-        src/astrial/Serial.cpp
-        src/astrial/SerialBuilder.cpp
-        src/astrial/Types.cpp
-        src/astrial/ports.cpp
-        src/astrial/detail.cpp
-        src/astrial/serial_control.cpp
-)
-
-set(ASTRIAL_READ_BUFFER_SIZE "4096" CACHE STRING "The default size of astrial serial backend read buffer")
-set(ASTRIAL_WRITE_BUFFER_SIZE "4096" CACHE STRING "The default size of astrial serial backend write buffer")
-
-target_include_directories(astrial PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-
-target_compile_features(astrial PUBLIC cxx_std_20)
-_astrial_configure_ipo(astrial)
-
-if (WIN32)
-    target_compile_options(astrial PRIVATE /utf-8)
-    target_compile_definitions(astrial PRIVATE
-            _WIN32_WINNT=0x0601
-            WIN32_LEAN_AND_MEAN
-            NOMINMAX)
-endif ()
-
-target_link_libraries(astrial PUBLIC tl-expected readerwriterqueue PRIVATE asio_standalone)
-
-if (WIN32)
-    target_link_libraries(astrial PRIVATE setupapi cfgmgr32)
-endif ()
-
-if (APPLE)
-    find_library(ASTRIAL_IOKIT_FRAMEWORK IOKit REQUIRED)
-    find_library(ASTRIAL_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
-    target_link_libraries(astrial PRIVATE
-            ${ASTRIAL_IOKIT_FRAMEWORK}
-            ${ASTRIAL_COREFOUNDATION_FRAMEWORK}
-    )
-endif ()
-
-if (UNIX AND ASTRIAL_IO_URING)
+add_library(astrial_serial
+    src/serial/serial.cpp src/serial/builder.cpp src/serial/types.cpp src/serial/ports.cpp
+    src/serial/detail/port_config.cpp src/serial/detail/serial_control.cpp)
+add_library(astrial::serial ALIAS astrial_serial)
+set_target_properties(astrial_serial PROPERTIES EXPORT_NAME serial)
+astrial_configure_library(astrial_serial)
+target_compile_definitions(astrial_serial PRIVATE ASTRIAL_READ_BUFFER_LENGTH=${ASTRIAL_READ_BUFFER_SIZE})
+target_link_libraries(astrial_serial PUBLIC astrial_core PRIVATE $<BUILD_INTERFACE:asio_standalone>)
+if(WIN32)
+    target_link_libraries(astrial_serial PRIVATE ws2_32 mswsock setupapi cfgmgr32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(astrial_serial PRIVATE Threads::Threads)
+endif()
+if(APPLE)
+    target_link_libraries(astrial_serial PRIVATE "-framework IOKit" "-framework CoreFoundation")
+endif()
+if(ASTRIAL_IO_URING)
     include(UseIoUring)
-endif ()
+endif()
 
-target_compile_definitions(astrial PUBLIC ASTRIAL_READ_BUFFER_LENGTH=${ASTRIAL_READ_BUFFER_SIZE})
-target_compile_definitions(astrial PUBLIC ASTRIAL_WRITE_BUFFER_LENGTH=${ASTRIAL_WRITE_BUFFER_SIZE})
+add_library(astrial INTERFACE)
+add_library(astrial::astrial ALIAS astrial)
+target_link_libraries(astrial INTERFACE astrial_serial)
+set(_astrial_exports astrial astrial_serial astrial_core tl-expected)
 
-if (ASTRIAL_BUILD_USB)
-    find_package(LibUSB 1.0 REQUIRED)
-    add_library(astrial_usb src/astrial/Usb.cpp)
+if(ASTRIAL_USB_ENABLED)
+    add_library(astrial_usb
+        src/usb/bulk_device.cpp src/usb/buffer_pool.cpp src/usb/enumeration.cpp src/usb/types.cpp
+        src/usb/detail/memory.cpp src/usb/detail/libusb_helpers.cpp)
     add_library(astrial::usb ALIAS astrial_usb)
-    target_include_directories(astrial_usb PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_features(astrial_usb PUBLIC cxx_std_20)
-    _astrial_configure_ipo(astrial_usb)
+    set_target_properties(astrial_usb PROPERTIES EXPORT_NAME usb)
+    astrial_configure_library(astrial_usb)
+    target_link_libraries(astrial_usb PUBLIC astrial_core PRIVATE LibUSB::LibUSB)
+    if(NOT WIN32)
+        target_link_libraries(astrial_usb PRIVATE Threads::Threads)
+    endif()
+    target_include_directories(astrial_usb PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(astrial_usb PUBLIC ASTRIAL_HAS_USB=1)
-    if (ASTRIAL_USB_READ_QUEUE_DEPTH LESS 1 OR ASTRIAL_USB_READ_QUEUE_DEPTH GREATER 32)
-        message(FATAL_ERROR "ASTRIAL_USB_READ_QUEUE_DEPTH must be between 1 and 32")
-    endif ()
-    # PUBLIC because UsbBulkConfig's default member initializer is part of the
-    # public header, so consumers must see the same value as the library build.
-    target_compile_definitions(astrial_usb PUBLIC
-        ASTRIAL_USB_READ_QUEUE_DEPTH=${ASTRIAL_USB_READ_QUEUE_DEPTH})
-    # Statistics counters are opt-in. The macro is PUBLIC because it gates the
-    # public UsbBulkStats type and UsbBulkDevice::stats(), so consumers must see
-    # the same definition as the library build. The HIL tool asserts on stats, so
-    # it forces the feature on.
-    if (ASTRIAL_USB_STATS OR ASTRIAL_BUILD_USB_HIL)
-        target_compile_definitions(astrial_usb PUBLIC ASTRIAL_USB_STATS=1)
-    endif ()
-    target_link_libraries(astrial_usb PUBLIC tl-expected PRIVATE LibUSB::LibUSB)
-    if (WIN32)
-        target_compile_options(astrial_usb PRIVATE /utf-8)
-        target_compile_definitions(astrial_usb PRIVATE
-                _WIN32_WINNT=0x0601
-                WIN32_LEAN_AND_MEAN
-                NOMINMAX)
-    endif ()
-endif ()
+    if(ASTRIAL_USB_STATS OR ASTRIAL_BUILD_HIL)
+        target_compile_definitions(astrial_usb PRIVATE ASTRIAL_USB_STATS=1)
+    endif()
+    target_link_libraries(astrial INTERFACE astrial_usb)
+    list(APPEND _astrial_exports astrial_usb)
+endif()
 
-if (ASTRIAL_BUILD_EXAMPLES)
+if(ASTRIAL_BUILD_EXAMPLES)
     add_subdirectory(examples)
-endif ()
-
-if (ASTRIAL_BUILD_TESTS)
+endif()
+if(ASTRIAL_BUILD_TESTS OR ASTRIAL_BUILD_HIL)
+    enable_testing()
     add_subdirectory(tests)
-endif ()
+endif()
 
-unset(_ASTRIAL_BUILD_EXAMPLES_DEFAULT)
-unset(_ASTRIAL_BUILD_TESTS_DEFAULT)
-unset(_ASTRIAL_IPO_ERROR)
-unset(_ASTRIAL_IPO_SUPPORTED)
+if(ASTRIAL_INSTALL)
+    set(_astrial_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/astrial")
+    configure_package_config_file(cmake/astrialConfig.cmake.in
+        "${CMAKE_CURRENT_BINARY_DIR}/astrialConfig.cmake"
+        INSTALL_DESTINATION "${_astrial_package_dir}")
+    write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/astrialConfigVersion.cmake"
+        COMPATIBILITY SameMajorVersion)
+    install(TARGETS ${_astrial_exports} EXPORT astrialTargets)
+    install(EXPORT astrialTargets NAMESPACE astrial:: DESTINATION "${_astrial_package_dir}")
+    install(DIRECTORY include/ 3rdparty/tl-expected/tl DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/astrialConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/astrialConfigVersion.cmake" DESTINATION "${_astrial_package_dir}")
+    if(ASTRIAL_USB_ENABLED)
+        install(FILES cmake/FindLibUSB.cmake DESTINATION "${_astrial_package_dir}")
+    endif()
+endif()

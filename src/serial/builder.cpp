@@ -1,8 +1,10 @@
-#include <astrial/SerialBuilder.hpp>
-#include <astrial/Serial.hpp>
+/* SPDX-License-Identifier: ISC */
 
-#include "asio/error_code.hpp"
+#include <astrial/serial/builder.hpp>
+#include <astrial/serial/serial.hpp>
 
+namespace astrial
+{
 SerialBuilder& SerialBuilder::baud_rate(const uint32_t rate)
 {
     m_rate = rate;
@@ -36,7 +38,7 @@ SerialBuilder& SerialBuilder::flow_control(const FlowControl flow_control)
 SerialBuilder& SerialBuilder::auto_reconnect(const bool enable, std::chrono::milliseconds interval)
 {
     m_auto_reconnect = enable;
-    m_reconnect_interval = std::move(interval);
+    m_reconnect_interval = interval;
     return *this;
 }
 
@@ -51,3 +53,21 @@ SerialBuilder& SerialBuilder::request_to_send(bool asserted)
     m_rts = asserted;
     return *this;
 }
+
+tl::expected<Serial, std::error_code> SerialBuilder::open(const std::string_view name) const
+{
+    if (m_rate == 0)
+        return tl::make_unexpected(make_error_code(SerialError::InvalidArgument));
+    if (m_rts && m_flow_control == FlowControl::Hardware)
+        return tl::make_unexpected(make_error_code(SerialError::UnsupportedOperation));
+    return open_configured(name);
+}
+
+tl::expected<Serial, std::error_code> SerialBuilder::open(const SerialInfo& info) const
+{
+    return open(info.port_name);
+}
+
+SerialBuilder Serial::builder() { return SerialBuilder{}; }
+
+} // namespace astrial

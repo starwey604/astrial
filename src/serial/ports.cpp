@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: ISC */
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -10,10 +12,10 @@
 #include <string>
 #include <utility>
 #include <vector>
-#include <astrial/port.hpp>
-#include <astrial/Serial.hpp>
+#include <filesystem>
+#include <astrial/serial/serial.hpp>
 
-#include <astrial/detail.hpp>
+#include "detail/port_config.hpp"
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -23,22 +25,26 @@
 #include <windows.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
 // DEVPKEY_Device_BusReportedDeviceDesc  {540B947E-8B40-45BC-A8A2-6A0B894CBDA2}, 4
 static const DEVPROPKEY s_BusReportedDesc = {
-    {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 4
-};
+    {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 4};
 
 static std::string from_wstring(const wchar_t* src, int len = -1)
 {
-    if (!src || (len == 0)) return {};
-    int needed = WideCharToMultiByte(CP_ACP, 0, src, len, nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) return {};
+    if (!src || (len == 0))
+        return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, src, len, nullptr, 0, nullptr, nullptr);
+    if (needed <= 0)
+        return {};
     std::string result(needed, 0);
-    WideCharToMultiByte(CP_ACP, 0, src, len, result.data(), needed, nullptr, nullptr);
-    if (needed > 0 && result.back() == 0) result.pop_back();
-    while (!result.empty() && (result.back() == ' ' || result.back() == '\t' || result.back() == '\0'))
-        result.
-            pop_back();
+    WideCharToMultiByte(CP_UTF8, 0, src, len, result.data(), needed, nullptr, nullptr);
+    if (needed > 0 && result.back() == 0)
+        result.pop_back();
+    while (!result.empty() &&
+           (result.back() == ' ' || result.back() == '\t' || result.back() == '\0'))
+        result.pop_back();
     return result;
 }
 #endif
@@ -46,26 +52,26 @@ static std::string from_wstring(const wchar_t* src, int len = -1)
 #if defined(__APPLE__)
 namespace
 {
-CFTypeRef copy_registry_property(io_registry_entry_t service, CFStringRef key,
-                                 bool search_parents)
+CFTypeRef copy_registry_property(io_registry_entry_t service, CFStringRef key, bool search_parents)
 {
     if (!search_parents)
     {
         return IORegistryEntryCreateCFProperty(service, key, kCFAllocatorDefault, 0);
     }
-    return IORegistryEntrySearchCFProperty(
-        service, kIOServicePlane, key, kCFAllocatorDefault,
-        kIORegistryIterateRecursively | kIORegistryIterateParents);
+    return IORegistryEntrySearchCFProperty(service, kIOServicePlane, key, kCFAllocatorDefault,
+                                           kIORegistryIterateRecursively |
+                                               kIORegistryIterateParents);
 }
 
 std::string cf_string_to_utf8(CFStringRef value)
 {
-    if (value == nullptr) return {};
+    if (value == nullptr)
+        return {};
 
     const CFIndex length = CFStringGetLength(value);
-    const CFIndex maximum =
-        CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
-    if (maximum <= 1) return {};
+    const CFIndex maximum = CFStringGetMaximumSizeForEncoding(length, kCFStringEncodingUTF8) + 1;
+    if (maximum <= 1)
+        return {};
 
     std::vector<char> buffer(static_cast<std::size_t>(maximum));
     if (!CFStringGetCString(value, buffer.data(), maximum, kCFStringEncodingUTF8))
@@ -79,7 +85,8 @@ std::string string_property(io_registry_entry_t service, CFStringRef key,
                             bool search_parents = true)
 {
     CFTypeRef property = copy_registry_property(service, key, search_parents);
-    if (property == nullptr) return {};
+    if (property == nullptr)
+        return {};
 
     std::string result;
     if (CFGetTypeID(property) == CFStringGetTypeID())
@@ -93,7 +100,8 @@ std::string string_property(io_registry_entry_t service, CFStringRef key,
 uint16_t uint16_property(io_registry_entry_t service, CFStringRef key)
 {
     CFTypeRef property = copy_registry_property(service, key, true);
-    if (property == nullptr) return 0;
+    if (property == nullptr)
+        return 0;
 
     int value = 0;
     if (CFGetTypeID(property) != CFNumberGetTypeID() ||
@@ -105,9 +113,11 @@ uint16_t uint16_property(io_registry_entry_t service, CFStringRef key)
     CFRelease(property);
     return static_cast<uint16_t>(value);
 }
-}
+} // namespace
 #endif
 
+namespace astrial
+{
 namespace fs = std::filesystem;
 
 std::vector<SerialInfo> Serial::list_ports()
@@ -161,8 +171,10 @@ std::vector<SerialInfo> Serial::list_ports()
 
                 if (found_usb)
                 {
-                    info.vendor_id = detail::parse_hex(detail::read_sys_file(usb_node / "idVendor")).value();
-                    info.product_id = detail::parse_hex(detail::read_sys_file(usb_node / "idProduct")).value();
+                    info.vendor_id =
+                        detail::parse_hex(detail::read_sys_file(usb_node / "idVendor")).value();
+                    info.product_id =
+                        detail::parse_hex(detail::read_sys_file(usb_node / "idProduct")).value();
                     info.serial_number = detail::read_sys_file(usb_node / "serial");
                     info.manufacturer = detail::read_sys_file(usb_node / "manufacturer");
                     info.description = "USB Serial Device";
@@ -180,13 +192,12 @@ std::vector<SerialInfo> Serial::list_ports()
     };
 #elif defined(__APPLE__)
     CFMutableDictionaryRef matching = IOServiceMatching(kIOSerialBSDServiceValue);
-    if (matching == nullptr) return ports;
+    if (matching == nullptr)
+        return ports;
 
-    CFDictionarySetValue(matching, CFSTR(kIOSerialBSDTypeKey),
-                         CFSTR(kIOSerialBSDAllTypes));
+    CFDictionarySetValue(matching, CFSTR(kIOSerialBSDTypeKey), CFSTR(kIOSerialBSDAllTypes));
     io_iterator_t iterator = IO_OBJECT_NULL;
-    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator) !=
-        KERN_SUCCESS)
+    if (IOServiceGetMatchingServices(MACH_PORT_NULL, matching, &iterator) != KERN_SUCCESS)
     {
         return ports;
     }
@@ -206,14 +217,16 @@ std::vector<SerialInfo> Serial::list_ports()
             {
                 info.description = string_property(service, CFSTR(kIOTTYDeviceKey), false);
             }
-            if (info.description.empty()) info.description = "Astrial Serial Port";
+            if (info.description.empty())
+                info.description = "Astrial Serial Port";
             ports.push_back(std::move(info));
         }
         IOObjectRelease(service);
     }
     IOObjectRelease(iterator);
 #elif defined(_WIN32)
-    const GUID guid = {0x4d36e978, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    const GUID guid = {
+        0x4d36e978, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
     // GUID_DEVCLASS_PORTS
     HDEVINFO device_info_set = SetupDiGetClassDevsW(&guid, nullptr, nullptr, DIGCF_PRESENT);
     if (device_info_set == INVALID_HANDLE_VALUE)
@@ -229,13 +242,15 @@ std::vector<SerialInfo> Serial::list_ports()
         SerialInfo info;
 
         // Get COMx Port
-        HKEY hkey = SetupDiOpenDevRegKey(device_info_set, &dev_info_data, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ);
+        HKEY hkey = SetupDiOpenDevRegKey(device_info_set, &dev_info_data, DICS_FLAG_GLOBAL, 0,
+                                         DIREG_DEV, KEY_READ);
         if (hkey != INVALID_HANDLE_VALUE)
         {
             wchar_t port_name_buf[256] = {};
             DWORD value_size = sizeof(port_name_buf);
             DWORD type = 0;
-            if (RegQueryValueExW(hkey, L"PortName", nullptr, &type, reinterpret_cast<LPBYTE>(port_name_buf),
+            if (RegQueryValueExW(hkey, L"PortName", nullptr, &type,
+                                 reinterpret_cast<LPBYTE>(port_name_buf),
                                  &value_size) == ERROR_SUCCESS)
             {
                 info.port_name = from_wstring(port_name_buf);
@@ -243,31 +258,34 @@ std::vector<SerialInfo> Serial::list_ports()
             RegCloseKey(hkey);
         }
 
-        if (info.port_name.empty()) continue;
+        if (info.port_name.empty())
+            continue;
 
         // try bus-reported device desc first (iProduct from USB descriptor)
         {
             DEVPROPTYPE prop_type;
             wchar_t desc_buf[256] = {};
             if (SetupDiGetDevicePropertyW(device_info_set, &dev_info_data, &s_BusReportedDesc,
-                                          &prop_type, reinterpret_cast<PBYTE>(desc_buf), sizeof(desc_buf), nullptr, 0))
+                                          &prop_type, reinterpret_cast<PBYTE>(desc_buf),
+                                          sizeof(desc_buf), nullptr, 0))
             {
                 info.description = from_wstring(desc_buf);
             }
 
             if (info.description.empty())
             {
-                if (SetupDiGetDeviceRegistryPropertyW(device_info_set, &dev_info_data, SPDRP_DEVICEDESC, nullptr,
-                                                      reinterpret_cast<PBYTE>(desc_buf), sizeof(desc_buf), nullptr))
+                if (SetupDiGetDeviceRegistryPropertyW(
+                        device_info_set, &dev_info_data, SPDRP_DEVICEDESC, nullptr,
+                        reinterpret_cast<PBYTE>(desc_buf), sizeof(desc_buf), nullptr))
                 {
                     info.description = from_wstring(desc_buf);
                 }
                 else
                 {
                     wchar_t friendly_name[256] = {};
-                    if (SetupDiGetDeviceRegistryPropertyW(device_info_set, &dev_info_data, SPDRP_FRIENDLYNAME, nullptr,
-                                                          reinterpret_cast<PBYTE>(friendly_name),
-                                                          sizeof(friendly_name), nullptr))
+                    if (SetupDiGetDeviceRegistryPropertyW(
+                            device_info_set, &dev_info_data, SPDRP_FRIENDLYNAME, nullptr,
+                            reinterpret_cast<PBYTE>(friendly_name), sizeof(friendly_name), nullptr))
                     {
                         info.description = from_wstring(friendly_name);
                     }
@@ -282,7 +300,8 @@ std::vector<SerialInfo> Serial::list_ports()
         // manufacturer
         wchar_t mfg_buf[256] = {};
         if (SetupDiGetDeviceRegistryPropertyW(device_info_set, &dev_info_data, SPDRP_MFG, nullptr,
-                                              reinterpret_cast<PBYTE>(mfg_buf), sizeof(mfg_buf), nullptr))
+                                              reinterpret_cast<PBYTE>(mfg_buf), sizeof(mfg_buf),
+                                              nullptr))
         {
             info.manufacturer = from_wstring(mfg_buf);
         }
@@ -300,8 +319,10 @@ std::vector<SerialInfo> Serial::list_ports()
             {
                 try
                 {
-                    info.vendor_id = static_cast<uint16_t>(std::stoul(id_str.substr(vid_pos + 4, 4), nullptr, 16));
-                    info.product_id = static_cast<uint16_t>(std::stoul(id_str.substr(pid_pos + 4, 4), nullptr, 16));
+                    info.vendor_id = static_cast<uint16_t>(
+                        std::stoul(id_str.substr(vid_pos + 4, 4), nullptr, 16));
+                    info.product_id = static_cast<uint16_t>(
+                        std::stoul(id_str.substr(pid_pos + 4, 4), nullptr, 16));
                 }
                 catch (...)
                 {
@@ -314,14 +335,17 @@ std::vector<SerialInfo> Serial::list_ports()
         for (int level = 0; level < 4; ++level)
         {
             DEVINST parent = 0;
-            if (CM_Get_Parent(&parent, dev, 0) != CR_SUCCESS) break;
+            if (CM_Get_Parent(&parent, dev, 0) != CR_SUCCESS)
+                break;
             dev = parent;
 
             WCHAR parent_id[512] = {};
-            if (CM_Get_Device_IDW(dev, parent_id, 512, 0) != CR_SUCCESS) continue;
+            if (CM_Get_Device_IDW(dev, parent_id, 512, 0) != CR_SUCCESS)
+                continue;
             std::string pid_str = from_wstring(parent_id);
 
-            if (pid_str.find("VID_") == std::string::npos) continue;
+            if (pid_str.find("VID_") == std::string::npos)
+                continue;
 
             // found the USB device node — try to get the bus-reported description (iProduct)
             HDEVINFO parent_info = SetupDiCreateDeviceInfoList(nullptr, nullptr);
@@ -334,17 +358,17 @@ std::vector<SerialInfo> Serial::list_ports()
                     DEVPROPTYPE prop_type;
                     wchar_t parent_desc[256] = {};
                     if (SetupDiGetDevicePropertyW(parent_info, &parent_data, &s_BusReportedDesc,
-                                                  &prop_type, reinterpret_cast<PBYTE>(parent_desc), sizeof(parent_desc),
-                                                  nullptr, 0))
+                                                  &prop_type, reinterpret_cast<PBYTE>(parent_desc),
+                                                  sizeof(parent_desc), nullptr, 0))
                     {
                         info.description = from_wstring(parent_desc);
                     }
                     else
                     {
                         wchar_t fallback[256] = {};
-                        if (SetupDiGetDeviceRegistryPropertyW(parent_info, &parent_data, SPDRP_DEVICEDESC, nullptr,
-                                                              reinterpret_cast<PBYTE>(fallback), sizeof(fallback),
-                                                              nullptr))
+                        if (SetupDiGetDeviceRegistryPropertyW(
+                                parent_info, &parent_data, SPDRP_DEVICEDESC, nullptr,
+                                reinterpret_cast<PBYTE>(fallback), sizeof(fallback), nullptr))
                         {
                             info.description = from_wstring(fallback);
                         }
@@ -372,3 +396,4 @@ std::vector<SerialInfo> Serial::list_ports()
 #endif
     return ports;
 }
+} // namespace astrial

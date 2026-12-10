@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: ISC
 
 # Prefer the exact active vcpkg triplet on Windows. A plain find_library()
 # search can otherwise select debug/lib/libusb-1.0.lib for a Release build
