@@ -1,11 +1,17 @@
-add_executable(01_connect 01_connect.cpp)
-target_link_libraries(01_connect PRIVATE astrial)
+# SPDX-License-Identifier: ISC
 
-add_executable(01_list_ports 01_list_ports.cpp)
-target_link_libraries(01_list_ports PRIVATE astrial)
+function(astrial_example transport name library)
+    set(target ${transport}_${name})
+    add_executable(${target} ${transport}/${name}.cpp)
+    target_link_libraries(${target} PRIVATE ${library})
+    astrial_enable_warnings(${target})
+endfunction()
 
-add_executable(02_reconnect 02_reconnect.cpp)
-target_link_libraries(02_reconnect PRIVATE astrial)
-
-add_executable(02_async_write 02_async_write.cpp)
-target_link_libraries(02_async_write PRIVATE astrial)
+foreach(example 01_list_ports 02_connect 03_reconnect 04_async_write)
+    astrial_example(serial ${example} astrial::serial)
+endforeach()
+if(TARGET astrial_usb)
+    astrial_example(usb 01_list_devices astrial::astrial)
+    astrial_example(usb 02_bulk_transfer astrial::usb)
+    astrial_example(usb 03_borrowed_pool astrial::usb)
+endif()
