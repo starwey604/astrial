@@ -1,3 +1,9 @@
-cmake-build*
-.idea
 build
+build-*
+cmake-build*
+.idea/
+.vscode/
+.cache/
+compile_commands.json
+.DS_Store
+*.user
