@@ -38,18 +38,45 @@ jobs:
 
       - name: Fetch pinned vcpkg baseline (Windows)
         if: runner.os == 'Windows'
-        run: git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --depth=1 origin 9e593bb18ea69cc5095e012465dcd675a822ed0d
+        run: |
+          $baseline = (Get-Content -Raw vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --depth=1 origin $baseline
 
       - name: Configure (Linux/macOS)
         if: runner.os != 'Windows'
-        run: cmake -S . -B build -DASTRIAL_BUILD_EXAMPLES=ON -DASTRIAL_BUILD_TESTS=ON -DASTRIAL_BUILD_USB=ON -DASTRIAL_IO_URING=OFF -DCMAKE_BUILD_TYPE=Release
+        run: >-
+          cmake -S . -B build -DASTRIAL_ENABLE_USB=ON -DASTRIAL_IO_URING=OFF
+          -DASTRIAL_BUILD_EXAMPLES=ON -DASTRIAL_BUILD_TESTS=ON -DASTRIAL_BUILD_HIL=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON -DCMAKE_BUILD_TYPE=Release
 
       - name: Configure (Windows)
         if: runner.os == 'Windows'
-        run: cmake -S . -B build -DASTRIAL_BUILD_EXAMPLES=ON -DASTRIAL_BUILD_TESTS=ON -DASTRIAL_BUILD_USB=ON -DASTRIAL_IO_URING=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_MANIFEST_FEATURES=usb
+        run: >-
+          cmake -S . -B build -DASTRIAL_ENABLE_USB=ON -DASTRIAL_IO_URING=OFF
+          -DASTRIAL_BUILD_EXAMPLES=ON -DASTRIAL_BUILD_TESTS=ON -DASTRIAL_BUILD_HIL=ON
+          -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_MANIFEST_FEATURES=usb
 
       - name: Build
         run: cmake --build build --config Release --parallel
 
       - name: Test
         run: ctest --test-dir build --build-config Release --output-on-failure
+
+      - name: Build serial-only and run CTest (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake -S . -B build-serial -DASTRIAL_ENABLE_USB=OFF -DASTRIAL_IO_URING=OFF \
+            -DASTRIAL_BUILD_EXAMPLES=ON -DASTRIAL_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=ON
+          cmake --build build-serial --parallel
+          ctest --test-dir build-serial --output-on-failure
+
+      - name: Build downstream consumers of the installed package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/astrial-install"
+          cmake -S .github/consumer -B "$RUNNER_TEMP/consumer" \
+            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/astrial-install" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/consumer" --parallel
