@@ -5,12 +5,14 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
+#include <latch>
 #include <iostream>
 #include <mutex>
 #include <poll.h>
@@ -296,6 +298,128 @@ void test_borrowed_and_owned_writes()
     ASTRIAL_REQUIRE_MSG(!owned_error, "owned TX reported an error");
 }
 
+// Replacing a registration must not return the first loan to the second reader.
+void test_replace_inflight_borrowed_read()
+{
+    PseudoTerminal terminal;
+    auto serial = open_serial(terminal);
+    std::array<uint8_t, 1> first{}, second{};
+    std::latch returned(2);
+    unsigned completions = 0;
+    serial.on_data_borrowed([&] { return std::span(first); },
+                            [&](auto ec, auto n)
+                            {
+                                ASTRIAL_REQUIRE(!ec && n == 1 && first[0] == 17 &&
+                                                completions == 0);
+                                ++completions;
+                                returned.count_down();
+                            });
+    serial.on_data_borrowed([&]() -> std::span<uint8_t>
+                            { return completions == 2 ? std::span<uint8_t>{} : std::span(second); },
+                            [&](auto ec, auto n)
+                            {
+                                ASTRIAL_REQUIRE(!ec && n == 1 && second[0] == 18 &&
+                                                completions == 1);
+                                ++completions;
+                                returned.count_down();
+                            });
+    ASTRIAL_REQUIRE(serial.set_baud_rate(115200)); // both registrations processed
+    terminal.write_all(std::array<uint8_t, 2>{17, 18});
+    returned.wait();
+    serial.close();
+}
+
+void test_timed_out_write_owns_data()
+{
+    PseudoTerminal terminal;
+    auto serial = open_serial(terminal);
+    std::latch entered(1), resume(1);
+    serial.async_write({},
+                       [&](auto ec, auto n)
+                       {
+                           ASTRIAL_REQUIRE(!ec && n == 0);
+                           entered.count_down();
+                           resume.wait();
+                       });
+    entered.wait();
+    {
+        std::array<uint8_t, 4> data{1, 2, 3, 4};
+        auto result = serial.write(data, 1ms);
+        ASTRIAL_REQUIRE(!result && result.error() == astrial::SerialError::WriteTimeout);
+        data.fill(0);
+    }
+    resume.count_down();
+    ASTRIAL_REQUIRE(terminal.read_exact(4) == (std::vector<uint8_t>{1, 2, 3, 4}));
+    serial.close();
+}
+
+void test_partial_batch_and_concurrent_close()
+{
+    PseudoTerminal terminal;
+    auto serial = open_serial(terminal);
+    const std::array<uint8_t, 1> byte{37};
+    const std::vector<uint8_t> large(1024 * 1024, 42);
+    constexpr unsigned requests = 140;
+    unsigned completions = 0;
+    std::size_t partial = 0;
+    serial.async_write({},
+                       [&](auto ec, auto)
+                       {
+                           ASTRIAL_REQUIRE(!ec);
+                           // Queue a full batch plus a backlog (including ring growth).
+                           // The PTY cannot absorb the large second request.
+                           for (unsigned i = 0; i < requests; ++i)
+                           {
+                               auto done = [&, i](auto error, auto n)
+                               {
+                                   ASTRIAL_REQUIRE(completions++ == i);
+                                   if (i == 0)
+                                       ASTRIAL_REQUIRE(!error && n == 1);
+                                   else if (i == 1)
+                                   {
+                                       ASTRIAL_REQUIRE(error && n > 0 && n < large.size());
+                                       partial = n;
+                                   }
+                                   else
+                                       ASTRIAL_REQUIRE(error && n == 0);
+                               };
+                               if (i == 1)
+                                   serial.async_write_borrowed(large, done);
+                               else
+                                   serial.async_write(byte, done);
+                           }
+                       });
+    ASTRIAL_REQUIRE(terminal.read_exact(2) == (std::vector<uint8_t>{37, 42}));
+
+    constexpr unsigned writers = 6;
+    std::barrier racing(writers + 1);
+    std::atomic<unsigned> callbacks{};
+    std::vector<std::jthread> threads;
+    for (unsigned i = 0; i < writers; ++i)
+        threads.emplace_back(
+            [&, i]
+            {
+                // Every timed waiter outlives its caller's wait. Race the next
+                // admission against close, with both kinds of blocking waiter.
+                auto timed = serial.write(byte, 1ms);
+                ASTRIAL_REQUIRE(!timed && timed.error() == astrial::SerialError::WriteTimeout);
+                racing.arrive_and_wait();
+                serial.async_write(byte,
+                                   [&](auto ec, auto n)
+                                   {
+                                       ASTRIAL_REQUIRE(ec && n == 0);
+                                       ++callbacks;
+                                   });
+                auto result = i % 2 ? serial.write(byte) : serial.write(byte, 2s);
+                ASTRIAL_REQUIRE(!result && result.error() != astrial::SerialError::WriteTimeout);
+            });
+    racing.arrive_and_wait();
+    serial.close();
+    threads.clear();
+    ASTRIAL_REQUIRE(callbacks == writers && completions == requests);
+    ASTRIAL_REQUIRE(terminal.read_exact(partial - 1) == std::vector<uint8_t>(partial - 1, 42));
+}
+
 void test_buffered_read_regression()
 {
     PseudoTerminal terminal;
@@ -470,6 +594,9 @@ int main()
     {
         test_borrowed_read_pause_resume_and_cancel();
         test_borrowed_and_owned_writes();
+        test_replace_inflight_borrowed_read();
+        test_timed_out_write_owns_data();
+        test_partial_batch_and_concurrent_close();
         test_buffered_read_regression();
         test_state_queries();
         test_runtime_reconfiguration();

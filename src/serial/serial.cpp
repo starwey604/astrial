@@ -6,9 +6,10 @@
 #include "detail/serial_control.hpp"
 
 #include <asio.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
-#include <deque>
+#include <condition_variable>
 #include <thread>
 #include <future>
 #include <mutex>
@@ -50,24 +51,86 @@ class Serial::Impl
     std::jthread m_thread;
     std::array<uint8_t, ASTRIAL_READ_BUFFER_LENGTH> m_rx_buffer{};
 
+    struct SyncWaiter
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::error_code error;
+        bool done{false};
+        std::atomic<uint32_t> refs{0}; // timed writes: one caller, one completion
+
+        tl::expected<void, std::error_code> wait(std::optional<std::chrono::milliseconds> timeout)
+        {
+            std::unique_lock lock(mutex);
+            const auto ready = [this] { return done; };
+            if (!timeout)
+                cv.wait(lock, ready);
+            else if (!cv.wait_for(lock, *timeout, ready))
+                return tl::make_unexpected(make_error_code(SerialError::WriteTimeout));
+            if (error)
+                return tl::make_unexpected(error);
+            return {};
+        }
+    };
+
     struct AsyncWriteReq
     {
         std::vector<uint8_t> owned;
         std::span<const uint8_t> borrowed;
         WriteCallback callback;
-        size_t offset{};
+        SyncWaiter* waiter{};
+        bool pooled_waiter{};
         std::span<const uint8_t> bytes() const noexcept
         {
             return owned.empty() ? borrowed : std::span<const uint8_t>(owned);
         }
     };
 
-    std::deque<AsyncWriteReq> m_write_queue;     // guarded by m_write_mutex
-    std::optional<AsyncWriteReq> m_active_write; // I/O thread only
+    // All queue and pool operations are serialized with admission and close.
+    class WriteQueue
+    {
+        std::vector<AsyncWriteReq> slots{64}; // power of two
+        std::size_t head{}, count{};
+
+      public:
+        bool empty() const { return count == 0; }
+
+        void push(AsyncWriteReq&& req)
+        {
+            if (count == slots.size())
+            {
+                std::vector<AsyncWriteReq> larger(2 * count);
+                for (std::size_t i = 0; i < count; ++i)
+                    larger[i] = std::move(slots[(head + i) & (count - 1)]);
+                slots.swap(larger);
+                head = 0;
+            }
+            slots[(head + count++) & (slots.size() - 1)] = std::move(req);
+        }
+
+        AsyncWriteReq pop()
+        {
+            auto req = std::exchange(slots[head], {});
+            head = (head + 1) & (slots.size() - 1);
+            --count;
+            return req;
+        }
+    } m_write_queue;
+    bool m_write_scheduled{false};
+    static constexpr std::size_t kMaxTxBuffers = 32, kMaxSyncWaiters = 16;
+    std::vector<std::vector<uint8_t>> m_tx_buf_pool;
+    std::vector<std::unique_ptr<SyncWaiter>> m_sync_waiter_pool;
+
+    // The batch, including Asio's buffer descriptors, lives until completion.
+    static constexpr std::size_t kMaxWriteBatch = 16;
+    std::array<AsyncWriteReq, kMaxWriteBatch> m_active_batch;
+    std::array<asio::const_buffer, kMaxWriteBatch> m_active_buffers;
+    std::size_t m_active_count{}, m_active_offset{};
 
     std::function<void(std::span<const uint8_t>)> m_data_callback;
     ReadBufferProvider m_read_buffer_provider;
     ReadCallback m_read_callback;
+    std::optional<std::pair<ReadBufferProvider, ReadCallback>> m_next_reader;
     std::function<void(const asio::error_code& code)> m_disconnect_callback;
     std::function<void()> m_reconnect_callback;
 
@@ -89,20 +152,28 @@ class Serial::Impl
         : m_ctx(1), m_port(m_ctx), m_reconnect_timer(m_ctx), m_pinout_timer(m_ctx),
           m_break_timer(m_ctx)
     {
+        m_tx_buf_pool.reserve(kMaxTxBuffers);
+        m_sync_waiter_pool.reserve(kMaxSyncWaiters);
     }
 
     ~Impl() { close(); }
 
     void drain_all_writes(const std::error_code& ec)
     {
-        std::deque<AsyncWriteReq> pending;
+        for (;;)
         {
-            std::lock_guard lock(m_write_mutex);
-            pending.swap(m_write_queue);
+            AsyncWriteReq req;
+            {
+                std::lock_guard lock(m_write_mutex);
+                if (m_write_queue.empty())
+                {
+                    m_write_scheduled = false;
+                    return;
+                }
+                req = m_write_queue.pop();
+            }
+            finish_write(req, ec, 0);
         }
-        for (auto& req : pending)
-            if (req.callback)
-                req.callback(ec, 0);
     }
 
     void close_on_context()
@@ -118,7 +189,7 @@ class Serial::Impl
             m_port.close(ec);
         }
 
-        if (!m_active_write)
+        if (m_active_count == 0)
         {
             drain_all_writes(asio::error::operation_aborted);
         }
@@ -176,7 +247,6 @@ class Serial::Impl
         // shutdown port first
         asio::error_code close_ec;
         m_port.close(close_ec);
-        m_read_started = false;
         m_state.store(SerialState::Disconnected, std::memory_order_release);
 
         drain_all_writes(ec);
@@ -207,6 +277,14 @@ class Serial::Impl
             {
                 if (timer_ec) // timer was canceled, exiting
                 {
+                    return;
+                }
+
+                // Retire completions for the old handle before lending buffers
+                // or accepting writes on the new connection.
+                if (m_read_started || m_active_count)
+                {
+                    schedule_reconnect();
                     return;
                 }
 
@@ -250,27 +328,27 @@ class Serial::Impl
 
             m_read_paused = false;
             m_read_started = true;
-            auto completion = m_read_callback;
+            struct BorrowedReader
+            {
+                Impl& impl;
+                void operator()(const asio::error_code& ec, std::size_t bytes) const
+                {
+                    impl.m_read_started = false;
+                    impl.m_read_callback(ec, bytes);
+                    if (impl.m_next_reader)
+                    {
+                        impl.m_read_buffer_provider = std::move(impl.m_next_reader->first);
+                        impl.m_read_callback = std::move(impl.m_next_reader->second);
+                        impl.m_next_reader.reset();
+                    }
+                    if (!ec || ec == asio::error::interrupted)
+                        impl.start_read_loop();
+                    else
+                        impl.handle_disconnection(ec);
+                }
+            };
             m_port.async_read_some(asio::buffer(buffer.data(), buffer.size()),
-                                   [this, completion = std::move(completion)](
-                                       const asio::error_code& ec, std::size_t bytes)
-                                   {
-                                       m_read_started = false;
-                                       completion(ec, bytes);
-
-                                       if (!ec || ec == asio::error::interrupted)
-                                       {
-                                           start_read_loop();
-                                           return;
-                                       }
-
-                                       if (ec == asio::error::operation_aborted &&
-                                           m_is_closed_by_user.load(std::memory_order_acquire))
-                                       {
-                                           return;
-                                       }
-                                       handle_disconnection(ec);
-                                   });
+                                   BorrowedReader{*this});
             return;
         }
 
@@ -312,67 +390,192 @@ class Serial::Impl
         m_port.async_read_some(asio::buffer(m_rx_buffer), Reader{*this});
     }
 
-    void enqueue_write(AsyncWriteReq req)
+    std::vector<uint8_t> copy_tx_locked(std::span<const uint8_t> data)
+    {
+        std::vector<uint8_t> buf;
+        if (!m_tx_buf_pool.empty())
+        {
+            buf = std::move(m_tx_buf_pool.back());
+            m_tx_buf_pool.pop_back();
+        }
+        buf.assign(data.begin(), data.end());
+        return buf;
+    }
+
+    struct WriteStarter
+    {
+        Impl& impl;
+        void operator()() const { impl.start_write_loop(); }
+    };
+
+    bool accepts_writes_locked() const
+    {
+        return !m_is_closed_by_user && m_state == ConnectionState::Connected;
+    }
+
+    void enqueue_locked(AsyncWriteReq&& req)
+    {
+        // Post under the admission lock, before close can release the work guard.
+        if (!m_write_scheduled)
+        {
+            asio::post(m_ctx, WriteStarter{*this});
+            m_write_scheduled = true;
+        }
+        m_write_queue.push(std::move(req));
+    }
+
+    void enqueue_async(std::span<const uint8_t> data, WriteCallback callback, bool copy)
     {
         {
-            // Admission and work-guard release share a lock: a successful enqueue
-            // always has a live executor to either complete it or cancel it.
             std::lock_guard lock(m_write_mutex);
-            if (!m_is_closed_by_user && m_state == ConnectionState::Connected)
+            if (accepts_writes_locked())
             {
-                const bool wake = m_write_queue.empty();
-                m_write_queue.push_back(std::move(req));
-                if (wake)
-                    asio::post(m_ctx, [this] { start_write_loop(); });
+                AsyncWriteReq req;
+                if (copy)
+                    req.owned = copy_tx_locked(data);
+                else
+                    req.borrowed = data;
+                req.callback = std::move(callback);
+                enqueue_locked(std::move(req));
                 return;
             }
         }
-        if (req.callback)
-            req.callback(SerialError::DeviceDisconnected, 0);
+        if (callback)
+            callback(SerialError::DeviceDisconnected, 0);
     }
 
     void start_write_loop()
     {
-        if (m_active_write)
+        if (m_active_count)
             return;
         {
             std::lock_guard lock(m_write_mutex);
-            if (m_write_queue.empty() || m_is_closed_by_user ||
-                m_state != ConnectionState::Connected)
+            if (m_write_queue.empty() || !accepts_writes_locked())
+            {
+                m_write_scheduled = false;
                 return;
-            m_active_write.emplace(std::move(m_write_queue.front()));
-            m_write_queue.pop_front();
+            }
+            m_write_scheduled = true;
+            do
+                m_active_batch[m_active_count++] = m_write_queue.pop();
+            while (m_active_count < kMaxWriteBatch && !m_write_queue.empty());
         }
         submit_active_write();
     }
 
+    struct WriteHandler
+    {
+        Impl& impl;
+        void operator()(const asio::error_code& ec, std::size_t transferred) const
+        {
+            impl.on_write(ec, transferred);
+        }
+    };
+
     void submit_active_write()
     {
-        const auto bytes = m_active_write->bytes().subspan(m_active_write->offset);
-        asio::async_write(m_port, asio::buffer(bytes.data(), bytes.size()),
-                          [this](const asio::error_code& ec, std::size_t transferred)
-                          {
-                              m_active_write->offset += transferred;
-                              if (ec == asio::error::interrupted && !m_is_closed_by_user &&
-                                  m_port.is_open())
-                              {
-                                  submit_active_write();
-                                  return;
-                              }
-                              auto finished = std::move(*m_active_write);
-                              m_active_write.reset();
-                              if (finished.callback)
-                                  finished.callback(ec, finished.offset);
-                              if (ec)
-                              {
-                                  handle_disconnection(ec);
-                                  drain_all_writes(ec);
-                              }
-                              else if (m_is_closed_by_user)
-                                  drain_all_writes(asio::error::operation_aborted);
-                              else
-                                  start_write_loop();
-                          });
+        if (m_active_count == 1)
+        {
+            const auto bytes = m_active_batch[0].bytes().subspan(m_active_offset);
+            asio::async_write(m_port, asio::buffer(bytes.data(), bytes.size()),
+                              WriteHandler{*this});
+            return;
+        }
+
+        auto skip = m_active_offset;
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < m_active_count; ++i)
+        {
+            auto bytes = m_active_batch[i].bytes();
+            if (skip >= bytes.size())
+            {
+                skip -= bytes.size();
+                continue;
+            }
+            bytes = bytes.subspan(skip);
+            skip = 0;
+            m_active_buffers[count++] = asio::buffer(bytes.data(), bytes.size());
+        }
+        asio::async_write(m_port,
+                          std::span<const asio::const_buffer>(m_active_buffers.data(), count),
+                          WriteHandler{*this});
+    }
+
+    void release_sync_waiter(SyncWaiter* w)
+    {
+        if (w->refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        {
+            std::unique_ptr<SyncWaiter> owner(w);
+            std::lock_guard lock(m_write_mutex);
+            if (!m_is_closed_by_user && m_sync_waiter_pool.size() < kMaxSyncWaiters)
+                m_sync_waiter_pool.push_back(std::move(owner));
+        }
+    }
+
+    void finish_write(AsyncWriteReq& req, const std::error_code& ec, std::size_t sent)
+    {
+        if (req.owned.capacity() && req.owned.capacity() <= 65536)
+        {
+            std::lock_guard lock(m_write_mutex);
+            if (m_tx_buf_pool.size() < kMaxTxBuffers)
+                m_tx_buf_pool.push_back(std::move(req.owned));
+        }
+        if (auto* w = req.waiter)
+        {
+            std::unique_lock lock(w->mutex);
+            w->error = ec;
+            w->done = true;
+            if (req.pooled_waiter)
+            {
+                lock.unlock();
+                w->cv.notify_one();
+                release_sync_waiter(w);
+            }
+            else
+            {
+                // A stack waiter may be destroyed as soon as its caller
+                // reacquires this lock. Notify before letting it go.
+                w->cv.notify_one();
+            }
+        }
+        else if (req.callback)
+            req.callback(ec, sent);
+    }
+
+    void on_write(const asio::error_code& ec, std::size_t transferred)
+    {
+        m_active_offset += transferred;
+        if (ec == asio::error::interrupted && !m_is_closed_by_user && m_port.is_open())
+        {
+            submit_active_write();
+            return;
+        }
+
+        auto remaining = m_active_offset;
+        bool failed = false;
+        for (std::size_t i = 0; i < m_active_count; ++i)
+        {
+            auto& req = m_active_batch[i];
+            const auto size = req.bytes().size();
+            const auto sent = std::min(remaining, size);
+            remaining -= sent;
+            // Completed prefixes succeed; the failing request and its suffix
+            // report the error, including the single-request/full-count case.
+            failed |= ec && (sent < size || i + 1 == m_active_count);
+            finish_write(req, failed ? ec : std::error_code{}, sent);
+            req = {};
+        }
+        m_active_count = m_active_offset = 0;
+
+        if (ec)
+        {
+            handle_disconnection(ec);
+            drain_all_writes(ec);
+        }
+        else if (m_is_closed_by_user)
+            drain_all_writes(asio::error::operation_aborted);
+        else
+            start_write_loop();
     }
 
     tl::expected<void, std::error_code> write(std::span<const uint8_t> data,
@@ -381,16 +584,44 @@ class Serial::Impl
         if (m_ctx.get_executor().running_in_this_thread())
             return tl::make_unexpected(
                 std::make_error_code(std::errc::resource_deadlock_would_occur));
-        auto completion = std::make_shared<std::promise<std::error_code>>();
-        auto future = completion->get_future();
-        enqueue_write({{data.begin(), data.end()},
-                       {},
-                       [completion](auto error, auto) { completion->set_value(error); }});
-        if (timeout && future.wait_for(*timeout) != std::future_status::ready)
-            return tl::make_unexpected(make_error_code(SerialError::WriteTimeout));
-        if (auto error = future.get())
-            return tl::make_unexpected(error);
-        return {};
+
+        if (!timeout)
+        {
+            SyncWaiter waiter;
+            {
+                std::lock_guard lock(m_write_mutex);
+                if (!accepts_writes_locked())
+                    return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+                enqueue_locked({{}, data, {}, &waiter, false});
+            }
+            return waiter.wait(std::nullopt);
+        }
+
+        SyncWaiter* w;
+        {
+            std::lock_guard lock(m_write_mutex);
+            if (!accepts_writes_locked())
+                return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
+
+            auto buf = copy_tx_locked(data);
+            std::unique_ptr<SyncWaiter> owner;
+            if (m_sync_waiter_pool.empty())
+                owner = std::make_unique<SyncWaiter>();
+            else
+            {
+                owner = std::move(m_sync_waiter_pool.back());
+                m_sync_waiter_pool.pop_back();
+            }
+            w = owner.get();
+            w->error = {};
+            w->done = false;
+            w->refs.store(2, std::memory_order_relaxed);
+            enqueue_locked({std::move(buf), {}, {}, w, true});
+            owner.release();
+        }
+        auto result = w->wait(timeout);
+        release_sync_waiter(w);
+        return result;
     }
 
     // Admit commands before the work guard can be released. All accepted
@@ -772,6 +1003,12 @@ void Serial::on_data_borrowed(ReadBufferProvider provider, ReadCallback callback
                        return;
                    }
                    impl->m_read_mode = Impl::ReadMode::Borrowed;
+                   // The provider and completion belong to the same loan.
+                   if (impl->m_read_started)
+                   {
+                       impl->m_next_reader.emplace(std::move(provider), std::move(callback));
+                       return;
+                   }
                    impl->m_read_buffer_provider = std::move(provider);
                    impl->m_read_callback = std::move(callback);
                    impl->start_read_loop();
@@ -811,7 +1048,7 @@ tl::expected<void, std::error_code> Serial::write(std::span<const uint8_t> data,
 void Serial::async_write(std::span<const uint8_t> data, WriteCallback callback)
 {
     if (m_impl)
-        m_impl->enqueue_write({{data.begin(), data.end()}, {}, std::move(callback)});
+        m_impl->enqueue_async(data, std::move(callback), true);
     else if (callback)
         callback(SerialError::DeviceDisconnected, 0);
 }
@@ -819,7 +1056,7 @@ void Serial::async_write(std::span<const uint8_t> data, WriteCallback callback)
 void Serial::async_write_borrowed(std::span<const uint8_t> data, WriteCallback callback)
 {
     if (m_impl)
-        m_impl->enqueue_write({{}, data, std::move(callback)});
+        m_impl->enqueue_async(data, std::move(callback), false);
     else if (callback)
         callback(SerialError::DeviceDisconnected, 0);
 }

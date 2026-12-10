@@ -111,7 +111,7 @@ void test_default_baud_rate()
 
 void test_concurrent_writes()
 {
-    // Each producer mixes blocking and owned async writes. The order between
+    // Each producer mixes unbounded, timed, and owned async writes. The order between
     // producers is unspecified, but each frame must arrive intact exactly once.
     constexpr unsigned producers = 4, per_producer = 32;
     using Frame = std::array<uint8_t, 64>;
@@ -136,8 +136,10 @@ void test_concurrent_writes()
                 for (unsigned i = 0; i < per_producer; ++i)
                 {
                     auto frame = frame_for(producer * per_producer + i);
-                    if (i % 2 == 0)
+                    if (i % 4 == 0)
                         ASTRIAL_REQUIRE(serial.write(frame));
+                    else if (i % 4 == 2)
+                        ASTRIAL_REQUIRE(serial.write(frame, 2s));
                     else
                         serial.async_write(frame,
                                            [&](const auto& error, size_t size)
