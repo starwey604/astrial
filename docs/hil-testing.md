@@ -6,7 +6,7 @@ Default `ctest` runs are strictly software-only (PTY + linker `--wrap` tests) an
 
 ```bash
 cmake -S . -B build-hil -DCMAKE_BUILD_TYPE=Release \
-  -DASTRIAL_ENABLE_USB=ON -DASTRIAL_BUILD_HIL=ON -DASTRIAL_IO_URING=OFF
+  -DASTRIAL_ENABLE_USB=ON -DASTRIAL_BUILD_HIL=ON
 cmake --build build-hil --parallel
 ```
 
@@ -58,3 +58,5 @@ Targets the bulk echo firmware (`2fe3:574d`, interface `0`, endpoints `0x81`/`0x
 ## Zephyr Reference Firmware
 
 Standalone Zephyr applications for FRDM-MCXN947 live under [`tests/hil/firmware/zephyr/`](../tests/hil/firmware/zephyr/README.md) and are completely isolated from the host library build.
+
+For cross-library performance benchmarking against `QSerialPort`, raw OS APIs, and raw `libusb-1.0`, see [starwey604/astrial-bench](https://github.com/starwey604/astrial-bench).
