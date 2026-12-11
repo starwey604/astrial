@@ -63,6 +63,14 @@ tl::expected<void, std::error_code> try_open(asio::serial_port& port, std::strin
     // try optimizing performance
 #ifdef _WIN32
     ::SetupComm(port.native_handle(), 65536, 65536);
+    // Asio defaults ReadIntervalTimeout to 1 ms, stalling partial ReadFile()
+    // completions until a system timer tick (~32 ms). Return immediately once
+    // at least one byte arrives, matching POSIX non-canonical VMIN=1 reads.
+    ::COMMTIMEOUTS timeouts{};
+    timeouts.ReadIntervalTimeout = MAXDWORD;
+    timeouts.ReadTotalTimeoutMultiplier = MAXDWORD;
+    timeouts.ReadTotalTimeoutConstant = MAXDWORD - 1;
+    ::SetCommTimeouts(port.native_handle(), &timeouts);
 #elif defined(__linux__)
     int fd = port.native_handle();
     serial_struct serial_opts{};

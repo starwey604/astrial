@@ -24,6 +24,10 @@
 
 namespace astrial::usb
 {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324) // Intentional alignas(64) padding on stats counters.
+#endif
 class BulkDevice::Impl
 {
     enum class ReadState
@@ -1071,6 +1075,9 @@ class BulkDevice::Impl
 #endif
     std::chrono::steady_clock::time_point m_next_reconnect{};
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 tl::expected<BulkDevice, std::error_code> BulkDevice::open(const BulkConfig& config)
 {
