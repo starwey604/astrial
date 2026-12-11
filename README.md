@@ -152,7 +152,7 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 ```cmake
 include(FetchContent)
 FetchContent_Declare(astrial
-    GIT_REPOSITORY https://github.com/Windewey/astrial.git
+    GIT_REPOSITORY https://github.com/starwey604/astrial.git
     GIT_TAG        v0.1.0)
 FetchContent_MakeAvailable(astrial)
 target_link_libraries(my_app PRIVATE astrial::astrial)
@@ -171,6 +171,24 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 | `ASTRIAL_ENABLE_IPO` | `ON` | Enable IPO/LTO for optimized build configurations |
 | `ASTRIAL_READ_BUFFER_SIZE` | `4096` | Internal serial receive buffer size in bytes |
 | `ASTRIAL_INSTALL` | `ON` (top-level) | Generate `cmake --install` and package config rules |
+
+---
+
+## Benchmarks
+
+Real-hardware benchmarks on an **NXP FRDM-MCXN947** (USB 2.0 High-Speed, 480 Mbps) across **Linux** and **Windows** compare `astrial::Serial` against `Qt6::SerialPort` (`QSerialPort`, both main-thread and worker `QThread`) and native OS APIs (`epoll` / `OVERLAPPED`), and `astrial::usb::BulkDevice` against raw `libusb-1.0`:
+
+![Astrial Hardware Benchmark Summary](docs/assets/benchmark-summary.svg)
+
+| Workload (FRDM-MCXN947 USB HS) | Linux (`Astrial` vs baseline) | Windows (`Astrial` vs baseline) |
+| --- | --- | --- |
+| **Serial 64 B echo** | **118.9 µs** / **3.9% CPU** (Raw OS 121.6 µs / 3.7%; `QSerialPort` 123.5 µs / **9.9% CPU**) | **124.6 µs** / **9.3% CPU** (Raw OS 124.7 µs / 11.8%; `QSerialPort` 157 µs / **57–63% CPU**) |
+| **Serial 64 B echo (UI load 8 ms / 16 ms)** | **p99 129.9 µs**, 0.53 MiB/s (`QSerialPort` main-thread **p99 8,138 µs**, 0.25 MiB/s) | **p99 166.1 µs**, 0.48 MiB/s (`QSerialPort` main-thread **p99 8,184 µs**, 0.18 MiB/s) |
+| **Serial 4 KiB RX stream** | **7.97 MiB/s**, **3.4% CPU**, 0 allocs (`QSerialPort` 4.3–4.4% CPU) | **8.11 MiB/s**, **1.6% CPU**, 0 allocs (`QSerialPort` **17.2–20.3% CPU**) |
+| **USB Bulk 64 B echo** | **79.1–80.0 µs** (Raw `libusb-1.0`: 79.0 µs) | **95.0–98.7 µs** (Raw `libusb-1.0`: 95.5 µs) |
+| **USB Bulk 4 KiB RX / TX stream** | **38.40 / 21.92 MiB/s**, **3.8% / 2.7% CPU**, 0 allocs (matches Raw `libusb-1.0`) | **31.9–32.5 / 21.87 MiB/s**, 0 allocs (matches Raw `libusb-1.0`: 32.9 / 21.9 MiB/s) |
+
+Full reproducible benchmark source, Zephyr firmwares, Linux PTY (`epoll` vs `io_uring`) results, raw JSON data, and charts live in the dedicated benchmark repository: **[starwey604/astrial-bench](https://github.com/starwey604/astrial-bench)**.
 
 ---
 

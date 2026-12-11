@@ -152,7 +152,7 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 ```cmake
 include(FetchContent)
 FetchContent_Declare(astrial
-    GIT_REPOSITORY https://github.com/Windewey/astrial.git
+    GIT_REPOSITORY https://github.com/starwey604/astrial.git
     GIT_TAG        v0.1.0)
 FetchContent_MakeAvailable(astrial)
 target_link_libraries(my_app PRIVATE astrial::astrial)
@@ -171,6 +171,24 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 | `ASTRIAL_ENABLE_IPO` | `ON` | 仅为优化构建配置开启 IPO/LTO |
 | `ASTRIAL_READ_BUFFER_SIZE` | `4096` | 串口内部接收缓冲区大小（字节） |
 | `ASTRIAL_INSTALL` | `ON`（顶层项目） | 生成安装与 `find_package` 导出规则 |
+
+---
+
+## 性能基准
+
+以下数据来自 **NXP FRDM-MCXN947**（USB 2.0 High-Speed，480 Mbps）在 **Linux** 与 **Windows** 双平台的真机实测，横向对比了 `astrial::Serial`、`Qt6::SerialPort`（`QSerialPort` 主线程与独立 `QThread`）及原生系统调用（`epoll` / `OVERLAPPED`），以及 `astrial::usb::BulkDevice` 与裸 `libusb-1.0`：
+
+![Astrial 硬件基准对比汇总](docs/assets/benchmark-summary.svg)
+
+| 测试项（FRDM-MCXN947 USB HS） | Linux（`Astrial` vs 对照组） | Windows（`Astrial` vs 对照组） |
+| --- | --- | --- |
+| **串口 64 B 回显** | **118.9 µs** / **3.9% CPU**（Raw OS 121.6 µs / 3.7%；`QSerialPort` 123.5 µs / **9.9% CPU**） | **124.6 µs** / **9.3% CPU**（Raw OS 124.7 µs / 11.8%；`QSerialPort` 157 µs / **57–63% CPU**） |
+| **串口 64 B 回显（模拟 UI 负载 8 ms / 16 ms）** | **p99 129.9 µs**，0.53 MiB/s（`QSerialPort` 主线程 **p99 8,138 µs**，0.25 MiB/s） | **p99 166.1 µs**，0.48 MiB/s（`QSerialPort` 主线程 **p99 8,184 µs**，0.18 MiB/s） |
+| **串口 4 KiB 单向 RX 流** | **7.97 MiB/s**，**3.4% CPU**，0 堆分配（`QSerialPort` 4.3–4.4% CPU） | **8.11 MiB/s**，**1.6% CPU**，0 堆分配（`QSerialPort` **17.2–20.3% CPU**） |
+| **USB Bulk 64 B 回显** | **79.1–80.0 µs**（裸 `libusb-1.0`：79.0 µs） | **95.0–98.7 µs**（裸 `libusb-1.0`：95.5 µs） |
+| **USB Bulk 4 KiB RX / TX 流** | **38.40 / 21.92 MiB/s**，**3.8% / 2.7% CPU**，0 堆分配（贴平裸 `libusb-1.0`） | **31.9–32.5 / 21.87 MiB/s**，0 堆分配（贴平裸 `libusb-1.0`：32.9 / 21.9 MiB/s） |
+
+完整可复现的基准源码、Zephyr 固件、Linux PTY（含 `epoll` vs `io_uring`）对比、原始 JSON 数据与全部图表见独立基准仓库：**[starwey604/astrial-bench](https://github.com/starwey604/astrial-bench)**。
 
 ---
 
