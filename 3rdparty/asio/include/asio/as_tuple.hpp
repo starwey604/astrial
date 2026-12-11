@@ -30,6 +30,8 @@ ASIO_INLINE_NAMESPACE_BEGIN
  * completion handler should be combined and passed as a single tuple argument.
  * The arguments are first moved into a @c std::tuple and that tuple is then
  * passed to the completion handler.
+ *
+ * @sa @ref overview_token_adapters "Completion token adapters"
  */
 template <typename CompletionToken>
 class as_tuple_t
@@ -68,6 +70,9 @@ public:
   {
     /// Specify @c as_tuple_t as the default completion token type.
     typedef as_tuple_t default_completion_token_type;
+
+    /// The adapted executor type, without the default completion token.
+    typedef InnerExecutor executor_without_default;
 
     /// Construct the adapted executor from the inner executor type.
     template <typename InnerExecutor1>

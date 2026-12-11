@@ -61,6 +61,8 @@ class basic_serial_port;
  * @par Thread Safety
  * @e Distinct @e objects: Safe.@n
  * @e Shared @e objects: Unsafe.
+ *
+ * @sa @ref overview_serial_ports "Serial ports"
  */
 template <typename Executor>
 class basic_serial_port
@@ -413,7 +415,7 @@ public:
    *
    * @param device The platform-specific device name.
    *
-   * @param ec Set the indicate what error occurred, if any.
+   * @param ec Set to indicate what error occurred, if any.
    */
   ASIO_SYNC_OP_VOID open(const std::string& device,
       asio::error_code& ec)
@@ -564,12 +566,12 @@ public:
    *
    * @throws asio::system_error Thrown on failure.
    *
-   * @sa SettableSerialPortOption @n
-   * asio::serial_port_base::baud_rate @n
-   * asio::serial_port_base::flow_control @n
-   * asio::serial_port_base::parity @n
-   * asio::serial_port_base::stop_bits @n
-   * asio::serial_port_base::character_size
+   * @sa
+   * @li asio::serial_port_base::baud_rate
+   * @li asio::serial_port_base::flow_control
+   * @li asio::serial_port_base::parity
+   * @li asio::serial_port_base::stop_bits
+   * @li asio::serial_port_base::character_size
    */
   template <typename SettableSerialPortOption>
   void set_option(const SettableSerialPortOption& option)
@@ -587,12 +589,12 @@ public:
    *
    * @param ec Set to indicate what error occurred, if any.
    *
-   * @sa SettableSerialPortOption @n
-   * asio::serial_port_base::baud_rate @n
-   * asio::serial_port_base::flow_control @n
-   * asio::serial_port_base::parity @n
-   * asio::serial_port_base::stop_bits @n
-   * asio::serial_port_base::character_size
+   * @sa
+   * @li asio::serial_port_base::baud_rate
+   * @li asio::serial_port_base::flow_control
+   * @li asio::serial_port_base::parity
+   * @li asio::serial_port_base::stop_bits
+   * @li asio::serial_port_base::character_size
    */
   template <typename SettableSerialPortOption>
   ASIO_SYNC_OP_VOID set_option(const SettableSerialPortOption& option,
@@ -611,12 +613,12 @@ public:
    *
    * @throws asio::system_error Thrown on failure.
    *
-   * @sa GettableSerialPortOption @n
-   * asio::serial_port_base::baud_rate @n
-   * asio::serial_port_base::flow_control @n
-   * asio::serial_port_base::parity @n
-   * asio::serial_port_base::stop_bits @n
-   * asio::serial_port_base::character_size
+   * @sa
+   * @li asio::serial_port_base::baud_rate
+   * @li asio::serial_port_base::flow_control
+   * @li asio::serial_port_base::parity
+   * @li asio::serial_port_base::stop_bits
+   * @li asio::serial_port_base::character_size
    */
   template <typename GettableSerialPortOption>
   void get_option(GettableSerialPortOption& option) const
@@ -635,12 +637,12 @@ public:
    *
    * @param ec Set to indicate what error occurred, if any.
    *
-   * @sa GettableSerialPortOption @n
-   * asio::serial_port_base::baud_rate @n
-   * asio::serial_port_base::flow_control @n
-   * asio::serial_port_base::parity @n
-   * asio::serial_port_base::stop_bits @n
-   * asio::serial_port_base::character_size
+   * @sa
+   * @li asio::serial_port_base::baud_rate
+   * @li asio::serial_port_base::flow_control
+   * @li asio::serial_port_base::parity
+   * @li asio::serial_port_base::stop_bits
+   * @li asio::serial_port_base::character_size
    */
   template <typename GettableSerialPortOption>
   ASIO_SYNC_OP_VOID get_option(GettableSerialPortOption& option,
@@ -773,7 +775,7 @@ public:
         void (asio::error_code, std::size_t)>(
           declval<initiate_async_write_some>(), token, buffers))
   {
-    return async_initiate<WriteToken,
+    ASIO_INVOKE_INLINE return async_initiate<WriteToken,
       void (asio::error_code, std::size_t)>(
         initiate_async_write_some(this), token, buffers);
   }
@@ -904,7 +906,7 @@ public:
         void (asio::error_code, std::size_t)>(
           declval<initiate_async_read_some>(), token, buffers))
   {
-    return async_initiate<ReadToken,
+    ASIO_INVOKE_INLINE return async_initiate<ReadToken,
       void (asio::error_code, std::size_t)>(
         initiate_async_read_some(this), token, buffers);
   }
@@ -938,7 +940,7 @@ private:
       ASIO_WRITE_HANDLER_CHECK(WriteHandler, handler) type_check;
 
       detail::non_const_lvalue<WriteHandler> handler2(handler);
-      self_->impl_.get_service().async_write_some(
+      ASIO_INVOKE_INLINE self_->impl_.get_service().async_write_some(
           self_->impl_.get_implementation(), buffers,
           handler2.value, self_->impl_.get_executor());
     }
@@ -971,7 +973,7 @@ private:
       ASIO_READ_HANDLER_CHECK(ReadHandler, handler) type_check;
 
       detail::non_const_lvalue<ReadHandler> handler2(handler);
-      self_->impl_.get_service().async_read_some(
+      ASIO_INVOKE_INLINE self_->impl_.get_service().async_read_some(
           self_->impl_.get_implementation(), buffers,
           handler2.value, self_->impl_.get_executor());
     }

@@ -56,6 +56,8 @@ class basic_random_access_file;
  * also thread safe. This means that it is permitted to perform concurrent
  * calls to these synchronous operations on a single file object. Other
  * synchronous operations, such as @c open or @c close, are not thread safe.
+ *
+ * @sa @ref overview_files "Files"
  */
 template <typename Executor>
 class basic_random_access_file
@@ -87,7 +89,7 @@ public:
   /// Construct a basic_random_access_file without opening it.
   /**
    * This constructor initialises a file without opening it. The file needs to
-   * be opened before data can be read from or or written to it.
+   * be opened before data can be read from or written to it.
    *
    * @param ex The I/O executor that the file will use, by default, to
    * dispatch handlers for any asynchronous operations performed on the file.
@@ -100,7 +102,7 @@ public:
   /// Construct a basic_random_access_file without opening it.
   /**
    * This constructor initialises a file without opening it. The file needs to
-   * be opened before data can be read from or or written to it.
+   * be opened before data can be read from or written to it.
    *
    * @param context An execution context which provides the I/O executor that
    * the file will use, by default, to dispatch handlers for any asynchronous
@@ -466,7 +468,7 @@ public:
         void (asio::error_code, std::size_t)>(
           declval<initiate_async_write_some_at>(), token, offset, buffers))
   {
-    return async_initiate<WriteToken,
+    ASIO_INVOKE_INLINE return async_initiate<WriteToken,
       void (asio::error_code, std::size_t)>(
         initiate_async_write_some_at(this), token, offset, buffers);
   }
@@ -602,7 +604,7 @@ public:
         void (asio::error_code, std::size_t)>(
           declval<initiate_async_read_some_at>(), token, offset, buffers))
   {
-    return async_initiate<ReadToken,
+    ASIO_INVOKE_INLINE return async_initiate<ReadToken,
       void (asio::error_code, std::size_t)>(
         initiate_async_read_some_at(this), token, offset, buffers);
   }
@@ -637,7 +639,7 @@ private:
       ASIO_WRITE_HANDLER_CHECK(WriteHandler, handler) type_check;
 
       detail::non_const_lvalue<WriteHandler> handler2(handler);
-      self_->impl_.get_service().async_write_some_at(
+      ASIO_INVOKE_INLINE self_->impl_.get_service().async_write_some_at(
           self_->impl_.get_implementation(), offset, buffers,
           handler2.value, self_->impl_.get_executor());
     }
@@ -670,7 +672,7 @@ private:
       ASIO_READ_HANDLER_CHECK(ReadHandler, handler) type_check;
 
       detail::non_const_lvalue<ReadHandler> handler2(handler);
-      self_->impl_.get_service().async_read_some_at(
+      ASIO_INVOKE_INLINE self_->impl_.get_service().async_read_some_at(
           self_->impl_.get_implementation(), offset, buffers,
           handler2.value, self_->impl_.get_executor());
     }

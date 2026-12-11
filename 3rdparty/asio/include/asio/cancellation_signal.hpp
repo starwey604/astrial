@@ -82,6 +82,9 @@ private:
 class cancellation_slot;
 
 /// A cancellation signal with a single slot.
+/**
+ * @sa @ref overview_cancellation "Per-operation cancellation"
+ */
 class cancellation_signal
 {
 public:
@@ -101,7 +104,7 @@ public:
 
   /// Returns the single slot associated with the signal.
   /**
-   * The signal object must remain valid for as long the slot may be used.
+   * The signal object must remain valid for as long as the slot may be used.
    * Destruction of the signal invalidates the slot.
    */
   cancellation_slot slot() noexcept;
@@ -114,6 +117,9 @@ private:
 };
 
 /// A slot associated with a cancellation signal.
+/**
+ * @sa @ref overview_cancellation "Per-operation cancellation"
+ */
 class cancellation_slot
 {
 public:
