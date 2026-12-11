@@ -8,9 +8,13 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(__linux__)
+#else
+#include <cerrno>
+#include <termios.h>
+#ifdef __linux__
 #include <sys/ioctl.h>
 #include <linux/serial.h>
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -152,24 +156,33 @@ set_flow_control(asio::serial_port& port, FlowControl flow_control, std::optiona
     return {};
 #else
     (void)manual_rts; // TCSANOW does not explicitly write the modem outputs.
-    asio::serial_port_base::flow_control::type asio_flow;
-    switch (flow_control)
+    termios state{};
+    const auto fd = port.native_handle();
+    if (::tcgetattr(fd, &state) < 0)
+        return tl::make_unexpected(std::error_code(errno, std::generic_category()));
+
+#if defined(CRTSCTS)
+    constexpr tcflag_t hardware = CRTSCTS;
+#elif defined(CCTS_OFLOW) && defined(CRTS_IFLOW)
+    constexpr tcflag_t hardware = CCTS_OFLOW | CRTS_IFLOW;
+#elif defined(__QNXNTO__)
+    constexpr tcflag_t hardware = IHFLOW | OHFLOW;
+#else
+    constexpr tcflag_t hardware = 0;
+#endif
+    state.c_iflag &= ~(IXON | IXOFF);
+    state.c_cflag &= ~hardware;
+    if (flow_control == FlowControl::Software)
+        state.c_iflag |= IXON | IXOFF;
+    else if (flow_control == FlowControl::Hardware)
     {
-    case FlowControl::Software:
-        asio_flow = asio::serial_port_base::flow_control::software;
-        break;
-    case FlowControl::Hardware:
-        asio_flow = asio::serial_port_base::flow_control::hardware;
-        break;
-    default:
-        asio_flow = asio::serial_port_base::flow_control::none;
-        break;
+        if (hardware == 0)
+            return tl::make_unexpected(make_error_code(SerialError::UnsupportedOperation));
+        state.c_cflag |= hardware;
     }
 
-    asio::error_code ec;
-    port.set_option(asio::serial_port_base::flow_control(asio_flow), ec);
-    if (ec)
-        return tl::make_unexpected(ec);
+    if (::tcsetattr(fd, TCSANOW, &state) < 0)
+        return tl::make_unexpected(std::error_code(errno, std::generic_category()));
     return {};
 #endif
 }

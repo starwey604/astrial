@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: ISC */
 
 // Software contract tests: a real PTY supplies transport/lifecycle behavior;
-// only modem/BREAK/counter ioctls are replaced at the linker boundary. These
+// modem/BREAK/counter ioctls and line settings are wrapped at the linker boundary. These
 // tests do not claim that a PTY has RS-232 pins or validates electrical levels.
 #include "test_assert.hpp"
 #include <astrial/serial.hpp>
@@ -42,8 +42,8 @@ struct NativeDriver
     int counter_error{};
     int queries{};
     int output_attempts{};
-    bool parity_mock{};
-    termios parity_state{};
+    bool termios_mock{};
+    termios termios_state{};
     bool breaking{};
     std::vector<std::pair<int, bool>> outputs;
     std::vector<bool> breaks;
@@ -445,29 +445,38 @@ void test_pinout_monitor()
     serial.close();
 }
 
-void test_parity_option_encoding()
+void test_termios_option_encoding()
 {
     driver.reset();
     Terminal terminal;
     auto serial = open(terminal);
     {
         std::lock_guard lock(driver.mutex);
-        driver.parity_mock = true;
-        driver.parity_state = {};
+        driver.termios_mock = true;
+        driver.termios_state = {};
+        driver.termios_state.c_cflag = CS8;
     }
     struct Reset
     {
         ~Reset()
         {
             std::lock_guard lock(driver.mutex);
-            driver.parity_mock = false;
+            driver.termios_mock = false;
         }
     } reset;
+    for (const auto& [bits, expected] :
+         {std::pair{astrial::DataBits::Five, CS5}, std::pair{astrial::DataBits::Six, CS6},
+          std::pair{astrial::DataBits::Seven, CS7}, std::pair{astrial::DataBits::Eight, CS8}})
+    {
+        ASTRIAL_REQUIRE(serial.set_data_bits(bits));
+        std::lock_guard lock(driver.mutex);
+        ASTRIAL_REQUIRE((driver.termios_state.c_cflag & CSIZE) == static_cast<tcflag_t>(expected));
+    }
 #ifdef CMSPAR
     ASTRIAL_REQUIRE_MSG(serial.set_parity(astrial::Parity::Mark).has_value(), "Mark setup failed");
     {
         std::lock_guard lock(driver.mutex);
-        ASTRIAL_REQUIRE_MSG((driver.parity_state.c_cflag & (CMSPAR | PARODD | PARENB)) ==
+        ASTRIAL_REQUIRE_MSG((driver.termios_state.c_cflag & (CMSPAR | PARODD | PARENB)) ==
                                 (CMSPAR | PARODD | PARENB),
                             "Mark flags wrong");
     }
@@ -475,32 +484,32 @@ void test_parity_option_encoding()
                         "Space setup failed");
     {
         std::lock_guard lock(driver.mutex);
-        ASTRIAL_REQUIRE_MSG((driver.parity_state.c_cflag & (CMSPAR | PARENB)) ==
+        ASTRIAL_REQUIRE_MSG((driver.termios_state.c_cflag & (CMSPAR | PARENB)) ==
                                     (CMSPAR | PARENB) &&
-                                !(driver.parity_state.c_cflag & PARODD),
+                                !(driver.termios_state.c_cflag & PARODD),
                             "Space flags wrong");
     }
 #endif
     ASTRIAL_REQUIRE_MSG(serial.set_parity(astrial::Parity::Odd).has_value(), "Odd setup failed");
     {
         std::lock_guard lock(driver.mutex);
-        ASTRIAL_REQUIRE_MSG((driver.parity_state.c_cflag & (PARENB | PARODD)) == (PARENB | PARODD),
+        ASTRIAL_REQUIRE_MSG((driver.termios_state.c_cflag & (PARENB | PARODD)) == (PARENB | PARODD),
                             "Odd flags wrong");
 #ifdef CMSPAR
-        ASTRIAL_REQUIRE_MSG(!(driver.parity_state.c_cflag & CMSPAR), "Mark/Space leaked into Odd");
+        ASTRIAL_REQUIRE_MSG(!(driver.termios_state.c_cflag & CMSPAR), "Mark/Space leaked into Odd");
 #endif
     }
     ASTRIAL_REQUIRE_MSG(serial.set_parity(astrial::Parity::Even).has_value(), "Even setup failed");
     {
         std::lock_guard lock(driver.mutex);
-        ASTRIAL_REQUIRE_MSG((driver.parity_state.c_cflag & PARENB) &&
-                                !(driver.parity_state.c_cflag & PARODD),
+        ASTRIAL_REQUIRE_MSG((driver.termios_state.c_cflag & PARENB) &&
+                                !(driver.termios_state.c_cflag & PARODD),
                             "Even flags wrong");
     }
     ASTRIAL_REQUIRE_MSG(serial.set_parity(astrial::Parity::None).has_value(), "None setup failed");
     {
         std::lock_guard lock(driver.mutex);
-        ASTRIAL_REQUIRE_MSG(!(driver.parity_state.c_cflag & (PARENB | PARODD)),
+        ASTRIAL_REQUIRE_MSG(!(driver.termios_state.c_cflag & (PARENB | PARODD)),
                             "None retained parity flags");
     }
     const auto invalid = serial.set_parity(static_cast<astrial::Parity>(99));
@@ -745,17 +754,17 @@ extern "C" int __real_tcsetattr(int, int, const termios*);
 extern "C" int __wrap_tcgetattr(int fd, termios* state)
 {
     std::lock_guard lock(driver.mutex);
-    if (!driver.parity_mock)
+    if (!driver.termios_mock)
         return __real_tcgetattr(fd, state);
-    *state = driver.parity_state;
+    *state = driver.termios_state;
     return 0;
 }
 extern "C" int __wrap_tcsetattr(int fd, int action, const termios* state)
 {
     std::lock_guard lock(driver.mutex);
-    if (!driver.parity_mock)
+    if (!driver.termios_mock)
         return __real_tcsetattr(fd, action, state);
-    driver.parity_state = *state;
+    driver.termios_state = *state;
     return 0;
 }
 
@@ -771,7 +780,7 @@ int main()
         test_callback_reentrancy_move_and_closed();
         test_pinout_monitor();
         test_counter_contract();
-        test_parity_option_encoding();
+        test_termios_option_encoding();
         test_break_clear_failure_and_command_close_race();
         test_reconnect_restores_outputs_not_break();
         std::cout << "astrial::Serial control software contract tests passed (no electrical "

@@ -102,4 +102,5 @@ bool cts = astrial::has_signal(pins, astrial::PinoutSignals::ClearToSend);
 - `Serial` is move-only. Moved-from instances safely return `SerialError::DeviceDisconnected` / `ConnectionState::Closed`.
 - `on_data`, `on_data_borrowed`, `on_pinout_changed`, `on_disconnect`, `on_reconnect`, and async completion callbacks execute on Astrial's I/O thread.
 - `close()` may be called from callbacks or any thread, but the `Serial` object itself must be destroyed outside its I/O thread.
+- On macOS, `close()` discards unsent output from the TTY queue so a stalled peer does not hold up shutdown. A successful write means the driver accepted the bytes; it does not confirm peer delivery.
 - Automatic reconnect detects device loss through active read/write I/O.

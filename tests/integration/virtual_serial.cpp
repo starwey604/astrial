@@ -116,6 +116,8 @@ class PseudoTerminal
                     continue;
                 throw std::system_error(errno, std::generic_category(), "PTY read");
             }
+            if (received == 0)
+                throw std::runtime_error("unexpected EOF reading PTY master");
             offset += static_cast<std::size_t>(received);
         }
         return result;
@@ -139,10 +141,9 @@ astrial::Serial open_serial(const PseudoTerminal& terminal)
     return std::move(opened.value());
 }
 
-#if defined(__linux__)
 // Opens the PTY slave a second time to read back the line settings that the
 // library applied to the same terminal. A Linux pseudo-terminal preserves the
-// baud rate, stop bits, and flow-control flags, but its driver forces 8N1, so
+// baud rate, stop bits, and flow-control flags, but its driver forces CS8 and disables parity, so
 // parity enable and character size are not observable through a PTY.
 termios read_slave_termios(const PseudoTerminal& terminal)
 {
@@ -160,7 +161,6 @@ termios read_slave_termios(const PseudoTerminal& terminal)
     ::close(fd);
     return attributes;
 }
-#endif
 
 template <typename Predicate>
 void wait_for(std::condition_variable& cv, std::mutex& mutex, Predicate predicate,
@@ -179,8 +179,8 @@ void test_borrowed_read_pause_resume_and_cancel()
     std::array<uint8_t, 64> buffer{};
     std::mutex mutex;
     std::condition_variable cv;
-    std::atomic<unsigned int> credits{1};
-    std::atomic<unsigned int> provider_calls{0};
+    bool credit = true;
+    unsigned provider_calls = 0;
     std::vector<uint8_t> received;
     std::error_code final_error;
     unsigned int completions = 0;
@@ -188,19 +188,13 @@ void test_borrowed_read_pause_resume_and_cancel()
     serial.on_data_borrowed(
         [&]() -> std::span<uint8_t>
         {
-            provider_calls.fetch_add(1, std::memory_order_relaxed);
-            unsigned int available = credits.load(std::memory_order_acquire);
-            while (available != 0)
-            {
-                if (credits.compare_exchange_weak(available, available - 1,
-                                                  std::memory_order_acq_rel))
-                {
-                    cv.notify_all();
-                    return buffer;
-                }
-            }
+            std::lock_guard lock(mutex);
+            ++provider_calls;
             cv.notify_all();
-            return {};
+            if (!credit)
+                return {};
+            credit = false;
+            return buffer;
         },
         [&](const std::error_code& error, std::size_t length)
         {
@@ -213,7 +207,9 @@ void test_borrowed_read_pause_resume_and_cancel()
 
     static constexpr std::array<uint8_t, 5> first{1, 2, 3, 4, 5};
     terminal.write_all(first);
-    wait_for(cv, mutex, [&] { return completions >= 1; }, "borrowed RX did not complete");
+    wait_for(
+        cv, mutex, [&] { return completions == 1 && provider_calls == 2; },
+        "borrowed RX did not complete");
 
     static constexpr std::array<uint8_t, 3> second{6, 7, 8};
     terminal.write_all(second);
@@ -223,9 +219,14 @@ void test_borrowed_read_pause_resume_and_cancel()
         ASTRIAL_REQUIRE_MSG(completions == 1, "empty provider span did not pause RX");
     }
 
-    credits.store(1, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex);
+        credit = true;
+    }
     serial.resume_read();
-    wait_for(cv, mutex, [&] { return completions >= 2; }, "resume_read did not re-arm RX");
+    wait_for(
+        cv, mutex, [&] { return completions == 2 && provider_calls == 4; },
+        "resume_read did not re-arm RX");
 
     {
         std::lock_guard lock(mutex);
@@ -234,10 +235,13 @@ void test_borrowed_read_pause_resume_and_cancel()
         ASTRIAL_REQUIRE_MSG(!final_error, "successful borrowed RX reported an error");
     }
 
-    credits.store(1, std::memory_order_release);
+    {
+        std::lock_guard lock(mutex);
+        credit = true;
+    }
     serial.resume_read();
     wait_for(
-        cv, mutex, [&] { return provider_calls.load(std::memory_order_acquire) >= 5; },
+        cv, mutex, [&] { return provider_calls == 5; },
         "final borrowed RX buffer was not acquired");
     serial.close();
 
@@ -377,7 +381,7 @@ void test_partial_batch_and_concurrent_close()
                                        ASTRIAL_REQUIRE(!error && n == 1);
                                    else if (i == 1)
                                    {
-                                       ASTRIAL_REQUIRE(error && n > 0 && n < large.size());
+                                       ASTRIAL_REQUIRE(error);
                                        partial = n;
                                    }
                                    else
@@ -417,7 +421,11 @@ void test_partial_batch_and_concurrent_close()
     serial.close();
     threads.clear();
     ASTRIAL_REQUIRE(callbacks == writers && completions == requests);
+    ASTRIAL_REQUIRE(partial > 0 && partial < large.size());
+#ifndef __APPLE__
+    // Darwin close discards pending TTY output; only the prefix read before close is observable.
     ASTRIAL_REQUIRE(terminal.read_exact(partial - 1) == std::vector<uint8_t>(partial - 1, 42));
+#endif
 }
 
 void test_buffered_read_regression()
@@ -466,16 +474,17 @@ void test_runtime_reconfiguration()
     auto serial = open_serial(terminal); // 115200 8N1
 
     ASTRIAL_REQUIRE_MSG(serial.set_baud_rate(57600).has_value(), "set_baud_rate failed");
-    ASTRIAL_REQUIRE_MSG(serial.set_parity(astrial::Parity::Odd).has_value(), "set_parity failed");
+    // PTYs may discard parity and character size changes or reject them with EINVAL.
+    const auto odd = serial.set_parity(astrial::Parity::Odd);
+    ASTRIAL_REQUIRE(odd || odd.error() == std::errc::invalid_argument);
     ASTRIAL_REQUIRE_MSG(serial.set_stop_bits(astrial::StopBits::Two).has_value(),
                         "set_stop_bits failed");
-    ASTRIAL_REQUIRE_MSG(serial.set_data_bits(astrial::DataBits::Seven).has_value(),
-                        "set_data_bits failed");
+    const auto seven = serial.set_data_bits(astrial::DataBits::Seven);
+    ASTRIAL_REQUIRE(seven || seven.error() == std::errc::invalid_argument);
+    ASTRIAL_REQUIRE(serial.set_data_bits(astrial::DataBits::Eight));
     ASTRIAL_REQUIRE_MSG(serial.is_open(), "runtime reconfiguration closed the port");
 
 #if defined(__linux__)
-    // astrial::Parity enable and character size cannot be checked through a PTY (the
-    // driver forces 8N1); they are covered by the hardware harness.
     const termios attributes = read_slave_termios(terminal);
     ASTRIAL_REQUIRE_MSG(cfgetospeed(&attributes) == B57600, "runtime baud rate was not applied");
     ASTRIAL_REQUIRE_MSG((attributes.c_cflag & CSTOPB) != 0,
@@ -494,27 +503,9 @@ void test_flow_control_api()
     ASTRIAL_REQUIRE_MSG(opened.has_value(), "open with hardware flow control failed");
     auto serial = std::move(opened.value());
 
-    ASTRIAL_REQUIRE_MSG(serial.set_flow_control(astrial::FlowControl::Software).has_value(),
-                        "set_flow_control(Software) failed");
-    ASTRIAL_REQUIRE_MSG(serial.set_flow_control(astrial::FlowControl::None).has_value(),
-                        "set_flow_control(None) failed");
-    ASTRIAL_REQUIRE_MSG(serial.is_open(), "flow control reconfiguration closed the port");
-}
-
-#if defined(__linux__)
-void test_flow_control_flags_linux()
-{
-    PseudoTerminal terminal;
-    auto opened = astrial::Serial::builder()
-                      .baud_rate(115200)
-                      .flow_control(astrial::FlowControl::Hardware)
-                      .auto_reconnect(false)
-                      .open(terminal.slave_name());
-    ASTRIAL_REQUIRE_MSG(opened.has_value(), "open with hardware flow control failed");
-    auto serial = std::move(opened.value());
-
     termios attributes = read_slave_termios(terminal);
-    ASTRIAL_REQUIRE_MSG((attributes.c_cflag & CRTSCTS) != 0,
+    ASTRIAL_REQUIRE((attributes.c_iflag & (IXON | IXOFF)) == 0);
+    ASTRIAL_REQUIRE_MSG((attributes.c_cflag & CRTSCTS) == CRTSCTS,
                         "hardware flow control did not set CRTSCTS");
 
     ASTRIAL_REQUIRE_MSG(serial.set_flow_control(astrial::FlowControl::Software).has_value(),
@@ -532,8 +523,8 @@ void test_flow_control_flags_linux()
                         "flow control None left IXON|IXOFF enabled");
     ASTRIAL_REQUIRE_MSG((attributes.c_cflag & CRTSCTS) == 0,
                         "flow control None left CRTSCTS enabled");
+    ASTRIAL_REQUIRE(serial.is_open());
 }
-#endif
 
 // A PTY verifies that missing hardware controls fail explicitly without
 // disrupting ordinary data I/O; it does not validate pin voltages or BREAK.
@@ -588,24 +579,28 @@ void test_runtime_set_on_closed_port()
 }
 } // namespace
 
+#define RUN_TEST(test)                                                                             \
+    do                                                                                             \
+    {                                                                                              \
+        std::cout << "[virtual_serial] " #test << std::endl;                                       \
+        test();                                                                                    \
+    } while (false)
+
 int main()
 {
     try
     {
-        test_borrowed_read_pause_resume_and_cancel();
-        test_borrowed_and_owned_writes();
-        test_replace_inflight_borrowed_read();
-        test_timed_out_write_owns_data();
-        test_partial_batch_and_concurrent_close();
-        test_buffered_read_regression();
-        test_state_queries();
-        test_runtime_reconfiguration();
-        test_flow_control_api();
-#if defined(__linux__)
-        test_flow_control_flags_linux();
-#endif
-        test_runtime_set_on_closed_port();
-        test_rs232_unsupported_and_closed();
+        RUN_TEST(test_borrowed_read_pause_resume_and_cancel);
+        RUN_TEST(test_borrowed_and_owned_writes);
+        RUN_TEST(test_replace_inflight_borrowed_read);
+        RUN_TEST(test_timed_out_write_owns_data);
+        RUN_TEST(test_partial_batch_and_concurrent_close);
+        RUN_TEST(test_buffered_read_regression);
+        RUN_TEST(test_state_queries);
+        RUN_TEST(test_runtime_reconfiguration);
+        RUN_TEST(test_flow_control_api);
+        RUN_TEST(test_runtime_set_on_closed_port);
+        RUN_TEST(test_rs232_unsupported_and_closed);
         std::cout << "Astrial virtual serial tests passed\n";
         return 0;
     }

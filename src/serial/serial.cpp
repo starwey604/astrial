@@ -17,6 +17,10 @@
 #include <type_traits>
 #include <utility>
 
+#ifdef __APPLE__
+#include <termios.h>
+#endif
+
 namespace astrial
 {
 class Serial::Impl
@@ -176,18 +180,28 @@ class Serial::Impl
         }
     }
 
+    void close_transport()
+    {
+        if (!m_port.is_open())
+            return;
+
+        asio::error_code ignored;
+        m_port.cancel(ignored);
+#ifdef __APPLE__
+        // Cancel stops Asio operations, not bytes already queued in the TTY.
+        // Discard those bytes so close need not wait for a stalled peer.
+        ::tcflush(m_port.native_handle(), TCOFLUSH);
+#endif
+        m_port.close(ignored);
+    }
+
     void close_on_context()
     {
         m_state.store(ConnectionState::Closed);
         m_reconnect_timer.cancel();
         auto break_callback = stop_controls();
 
-        if (m_port.is_open())
-        {
-            asio::error_code ec;
-            m_port.cancel(ec);
-            m_port.close(ec);
-        }
+        close_transport();
 
         if (m_active_count == 0)
         {
@@ -244,9 +258,7 @@ class Serial::Impl
         // Cancel control work before closing; callbacks see the disconnected
         // state, and no BREAK or sampled baseline leaks into a new connection.
         auto break_callback = stop_controls();
-        // shutdown port first
-        asio::error_code close_ec;
-        m_port.close(close_ec);
+        close_transport();
         m_state.store(SerialState::Disconnected, std::memory_order_release);
 
         drain_all_writes(ec);
@@ -967,7 +979,7 @@ tl::expected<void, std::error_code> Serial::set_flow_control(const FlowControl f
     if (!impl)
         return tl::make_unexpected(make_error_code(SerialError::DeviceDisconnected));
     return impl->run_on_context([impl, flow_control]
-                                  { return impl->apply_flow_control(flow_control); });
+                                { return impl->apply_flow_control(flow_control); });
 }
 
 void Serial::on_data(std::function<void(std::span<const uint8_t>)> callback)
