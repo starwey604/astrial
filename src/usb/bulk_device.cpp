@@ -3,6 +3,7 @@
 #include <astrial/usb/bulk_device.hpp>
 #include "detail/libusb_helpers.hpp"
 #include "detail/memory.hpp"
+#include <condition_variable>
 #include <future>
 #include <optional>
 #include <algorithm>
@@ -38,6 +39,17 @@ class BulkDevice::Impl
         Closed
     };
 
+    // Owned by the blocking caller until the completion callback retires it.
+    // Registration, submit, cancellation and retirement share m_device_mutex.
+    struct ControlRequest
+    {
+        Impl& owner;
+        libusb_transfer* transfer;
+        std::condition_variable completed{};
+        bool done{};
+        bool cancelling{};
+    };
+
   public:
     struct ReadSlot
     {
@@ -57,7 +69,16 @@ class BulkDevice::Impl
         bool dev_mem{false};
     };
 
-    explicit Impl(BulkConfig config) : m_config(std::move(config)) {}
+    Impl(BulkConfig config, bool control_only)
+        : m_config(std::move(config)), m_control_only(control_only),
+          m_interfaces{m_config.bulk_interface.interface_number}
+    {
+        for (auto number : m_config.extra_interfaces)
+        {
+            if (std::find(m_interfaces.begin(), m_interfaces.end(), number) == m_interfaces.end())
+                m_interfaces.push_back(number);
+        }
+    }
 
     ~Impl() { close(); }
 
@@ -73,24 +94,27 @@ class BulkDevice::Impl
         if (!open_result)
             return open_result;
 
-        m_read_slots.reserve(m_config.read_queue_depth);
-        for (std::size_t index = 0; index < m_config.read_queue_depth; ++index)
+        if (!m_control_only)
         {
-            auto slot = std::make_unique<ReadSlot>();
-            slot->owner = this;
-            slot->index = index;
-            slot->transfer = libusb_alloc_transfer(0);
-            if (slot->transfer == nullptr)
+            m_read_slots.reserve(m_config.read_queue_depth);
+            for (std::size_t index = 0; index < m_config.read_queue_depth; ++index)
+            {
+                auto slot = std::make_unique<ReadSlot>();
+                slot->owner = this;
+                slot->index = index;
+                slot->transfer = libusb_alloc_transfer(0);
+                if (slot->transfer == nullptr)
+                {
+                    return tl::make_unexpected(make_error_code(Error::IoError));
+                }
+                m_read_slots.push_back(std::move(slot));
+            }
+
+            m_write_transfer = libusb_alloc_transfer(0);
+            if (m_write_transfer == nullptr)
             {
                 return tl::make_unexpected(make_error_code(Error::IoError));
             }
-            m_read_slots.push_back(std::move(slot));
-        }
-
-        m_write_transfer = libusb_alloc_transfer(0);
-        if (m_write_transfer == nullptr)
-        {
-            return tl::make_unexpected(make_error_code(Error::IoError));
         }
 
         m_state.store(State::Connected, std::memory_order_release);
@@ -262,6 +286,11 @@ class BulkDevice::Impl
             m_write_callback = {};
             m_owned_write_buffer.clear();
             m_write_active.store(false, std::memory_order_release);
+            if (result == LIBUSB_ERROR_NO_DEVICE)
+            {
+                m_disconnect_pending.store(true);
+                wake_event_thread();
+            }
             ASTRIAL_USB_STAT_ADD(m_errors, 1);
             return tl::make_unexpected(detail::from_libusb_error(result));
         }
@@ -327,6 +356,79 @@ class BulkDevice::Impl
         return {};
     }
 
+    template <typename Byte>
+    tl::expected<std::size_t, std::error_code> control_transfer(const ControlSetup& setup,
+                                                                std::span<Byte> data,
+                                                                std::chrono::milliseconds timeout)
+    {
+        if (s_event_owner == this)
+            return tl::make_unexpected(
+                std::make_error_code(std::errc::resource_deadlock_would_occur));
+        const bool in = (setup.request_type & LIBUSB_ENDPOINT_DIR_MASK) == LIBUSB_ENDPOINT_IN;
+        if ((in && std::is_const_v<Byte>) || data.size() > UINT16_MAX || timeout.count() <= 0 ||
+            timeout.count() > UINT_MAX)
+            return tl::make_unexpected(make_error_code(Error::InvalidArgument));
+
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::unique_lock manual(m_manual_event_mutex, std::defer_lock);
+        if (!m_config.run_event_thread && !manual.try_lock_until(deadline))
+            return tl::make_unexpected(make_error_code(Error::TransferTimeout));
+
+        std::vector<uint8_t> packet(LIBUSB_CONTROL_SETUP_SIZE + data.size());
+        libusb_fill_control_setup(packet.data(), setup.request_type, setup.request, setup.value,
+                                  setup.index, static_cast<uint16_t>(data.size()));
+        auto* payload = packet.data() + LIBUSB_CONTROL_SETUP_SIZE;
+        if (!in)
+            std::copy(data.begin(), data.end(), payload);
+
+        std::unique_ptr<libusb_transfer, decltype(&libusb_free_transfer)> transfer(
+            libusb_alloc_transfer(0), libusb_free_transfer);
+        if (!transfer)
+            return tl::make_unexpected(make_error_code(Error::IoError));
+        ControlRequest request{*this, transfer.get()};
+        std::unique_lock lock(m_device_mutex);
+        if (m_stopping.load() || state() != State::Connected)
+            return tl::make_unexpected(make_error_code(Error::DeviceDisconnected));
+        libusb_fill_control_transfer(transfer.get(), m_handle, packet.data(), control_completed,
+                                     &request, static_cast<unsigned int>(timeout.count()));
+        m_controls.push_back(&request);
+        const int result = libusb_submit_transfer(transfer.get());
+        if (result != LIBUSB_SUCCESS)
+        {
+            m_controls.pop_back();
+            if (result == LIBUSB_ERROR_NO_DEVICE)
+            {
+                // Only the event owner may cancel reads or run disconnect callbacks.
+                m_disconnect_pending.store(true);
+                lock.unlock();
+                if (manual.owns_lock())
+                {
+                    EventOwnerGuard owner(this);
+                    process_disconnect();
+                }
+                else
+                    wake_event_thread();
+            }
+            return tl::make_unexpected(detail::from_libusb_error(result));
+        }
+
+        const bool timed_out = wait_control(request, deadline, lock);
+        lock.unlock();
+        if (timed_out)
+            return tl::make_unexpected(make_error_code(Error::TransferTimeout));
+        if (auto error = detail::from_transfer_status(transfer->status))
+            return tl::make_unexpected(error);
+        const auto bytes = static_cast<std::size_t>(transfer->actual_length);
+        if (bytes > data.size())
+            return tl::make_unexpected(make_error_code(Error::TransferOverflow));
+        if constexpr (!std::is_const_v<Byte>)
+        {
+            if (in && bytes)
+                std::copy_n(payload, bytes, data.begin());
+        }
+        return bytes;
+    }
+
     void set_disconnect_callback(std::function<void(const std::error_code&)> callback)
     {
         std::lock_guard lock(m_mutex);
@@ -383,6 +485,7 @@ class BulkDevice::Impl
         if (first_close)
         {
             m_state.store(State::Closed, std::memory_order_release);
+            cancel_controls();
             wake_event_thread();
         }
 
@@ -405,10 +508,7 @@ class BulkDevice::Impl
         if (!m_config.run_event_thread && m_context != nullptr)
         {
             EventOwnerGuard owner_guard(this);
-            cancel_write();
-            drain_reads(ReadState::Closed);
-            while (m_write_active.load(std::memory_order_acquire))
-                handle_events();
+            drain_transfers();
         }
         std::lock_guard lifecycle_lock(m_read_lifecycle_mutex);
         release_owned_buffers();
@@ -456,14 +556,14 @@ class BulkDevice::Impl
         EventOwnerGuard owner_guard(this);
         int completed = 0;
         PollCompletedGuard completed_guard(m_poll_completed, completed);
+        process_disconnect();
 
         if (m_read_state.load(std::memory_order_acquire) == ReadState::StopRequested)
             drain_reads(ReadState::Idle);
         else if (state() == State::Connected && can_arm_reads())
             arm_reads();
         else if (state() == State::Reconnecting &&
-                 std::chrono::steady_clock::now() >= m_next_reconnect &&
-                 !m_write_active.load(std::memory_order_acquire) && !reads_active())
+                 std::chrono::steady_clock::now() >= m_next_reconnect && m_handle == nullptr)
             attempt_reconnect();
 
         timeval tv{};
@@ -480,8 +580,10 @@ class BulkDevice::Impl
         {
             const auto error = detail::from_libusb_error(result);
             mark_disconnected(error);
+            process_disconnect();
             return tl::make_unexpected(error);
         }
+        process_disconnect();
         return completed != 0;
     }
 
@@ -553,8 +655,8 @@ class BulkDevice::Impl
                 continue;
             }
 
-            auto endpoint_info =
-                detail::inspect_bulk_interface(devices[index], m_config.bulk_interface);
+            auto endpoint_info = detail::inspect_interfaces(
+                devices[index], m_interfaces, m_control_only ? nullptr : &m_config.bulk_interface);
             if (!endpoint_info)
             {
                 last_error = endpoint_info.error();
@@ -573,11 +675,20 @@ class BulkDevice::Impl
                 }
             }
 
-            const int claim_result =
-                libusb_claim_interface(candidate, m_config.bulk_interface.interface_number);
-            if (claim_result != LIBUSB_SUCCESS)
+            std::size_t claimed = 0;
+            for (auto number : m_interfaces)
             {
-                last_error = detail::from_libusb_error(claim_result);
+                const int result = libusb_claim_interface(candidate, number);
+                if (result != LIBUSB_SUCCESS)
+                {
+                    last_error = detail::from_libusb_error(result);
+                    break;
+                }
+                ++claimed;
+            }
+            if (claimed != m_interfaces.size())
+            {
+                release_interfaces(candidate, claimed);
                 libusb_close(candidate);
                 continue;
             }
@@ -595,12 +706,18 @@ class BulkDevice::Impl
         return tl::make_unexpected(last_error);
     }
 
+    void release_interfaces(libusb_device_handle* handle, std::size_t count) const
+    {
+        while (count > 0)
+            (void)libusb_release_interface(handle, m_interfaces[--count]);
+    }
+
     void close_handle()
     {
         std::lock_guard device_lock(m_device_mutex);
         if (m_handle == nullptr)
             return;
-        (void)libusb_release_interface(m_handle, m_config.bulk_interface.interface_number);
+        release_interfaces(m_handle, m_interfaces.size());
         libusb_close(m_handle);
         m_handle = nullptr;
     }
@@ -636,6 +753,93 @@ class BulkDevice::Impl
             if (slot->submitted && libusb_cancel_transfer(slot->transfer) == LIBUSB_SUCCESS)
                 ASTRIAL_USB_STAT_ADD(m_cancellations, 1);
         }
+    }
+
+    static void LIBUSB_CALL control_completed(libusb_transfer* transfer)
+    {
+        auto& request = *static_cast<ControlRequest*>(transfer->user_data);
+        auto& self = request.owner;
+        if (self.m_poll_completed)
+            *self.m_poll_completed = 1;
+        std::unique_lock lock(self.m_device_mutex);
+        std::erase(self.m_controls, &request);
+        if (transfer->status == LIBUSB_TRANSFER_NO_DEVICE)
+        {
+            // The transfer has retired; neither a deadline nor close() from
+            // on_disconnect should attempt to cancel it during the callback.
+            request.cancelling = true;
+            lock.unlock();
+            self.mark_disconnected(Error::DeviceDisconnected);
+            lock.lock();
+        }
+        request.done = true;
+        request.completed.notify_one();
+    }
+
+    static void cancel_control(ControlRequest& request)
+    {
+        if (!request.cancelling)
+        {
+            request.cancelling = true;
+            (void)libusb_cancel_transfer(request.transfer);
+        }
+    }
+
+    void cancel_controls()
+    {
+        std::lock_guard lock(m_device_mutex);
+        for (auto* request : m_controls)
+            cancel_control(*request);
+    }
+
+    bool controls_active() const
+    {
+        std::lock_guard lock(m_device_mutex);
+        return !m_controls.empty();
+    }
+
+    // Manual callers hold the event lock throughout, but never the device
+    // lock while dispatching callbacks. Cancellation still needs a completion.
+    bool wait_control(ControlRequest& request, std::chrono::steady_clock::time_point deadline,
+                      std::unique_lock<std::mutex>& lock)
+    {
+        const auto done = [&] { return request.done; };
+        if (m_config.run_event_thread)
+        {
+            if (request.completed.wait_until(lock, deadline, done))
+                return false;
+        }
+        else
+        {
+            while (!done())
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                    break;
+                lock.unlock();
+                (void)poll_once(
+                    std::chrono::duration_cast<std::chrono::microseconds>(deadline - now));
+                lock.lock();
+            }
+            if (done())
+                return false;
+        }
+
+        const bool timed_out = !request.cancelling;
+        cancel_control(request);
+        if (m_config.run_event_thread)
+            request.completed.wait(lock, done);
+        else
+        {
+            EventOwnerGuard owner(this);
+            while (!done())
+            {
+                lock.unlock();
+                handle_events();
+                lock.lock();
+            }
+        }
+        return timed_out;
     }
 
     void cancel_write(std::optional<uint64_t> generation = std::nullopt)
@@ -684,23 +888,29 @@ class BulkDevice::Impl
         s_event_owner = this;
         while (!m_stopping.load(std::memory_order_acquire))
         {
+            process_disconnect();
             if (m_read_state.load(std::memory_order_acquire) == ReadState::StopRequested)
                 drain_reads(ReadState::Idle);
             else if (state() == State::Connected)
                 arm_reads();
             else if (state() == State::Reconnecting &&
-                     std::chrono::steady_clock::now() >= m_next_reconnect &&
-                     !m_write_active.load(std::memory_order_acquire) && !reads_active())
+                     std::chrono::steady_clock::now() >= m_next_reconnect && m_handle == nullptr)
                 attempt_reconnect();
 
             handle_events();
         }
 
+        drain_transfers();
+        s_event_owner = nullptr;
+    }
+
+    void drain_transfers()
+    {
+        cancel_controls();
         cancel_write();
         drain_reads(ReadState::Closed);
-        while (m_write_active.load(std::memory_order_acquire))
+        while (m_write_active.load(std::memory_order_acquire) || controls_active())
             handle_events();
-        s_event_owner = nullptr;
     }
 
     // Prefers libusb DMA memory (zero-copy) and falls back to page-aligned
@@ -952,6 +1162,8 @@ class BulkDevice::Impl
             wake_event_thread();
         cancel_reads();
         cancel_write();
+        cancel_controls();
+        m_disconnect_pending.store(false);
         m_next_reconnect = std::chrono::steady_clock::now() + m_config.reconnect_interval;
 
         std::function<void(const std::error_code&)> callback;
@@ -963,20 +1175,33 @@ class BulkDevice::Impl
             callback(error);
     }
 
+    // Only run outside libusb callbacks. Even without auto-reconnect, retire
+    // the old handle once every transfer (including EP0) has drained.
+    void process_disconnect()
+    {
+        if (m_disconnect_pending.load())
+            mark_disconnected(Error::DeviceDisconnected);
+        const auto current = state();
+        if ((current != State::Reconnecting && current != State::Disconnected) || !m_handle ||
+            m_write_active.load() || reads_active() || controls_active())
+            return;
+        std::unique_lock lifecycle_lock(m_read_lifecycle_mutex, std::try_to_lock);
+        if (!lifecycle_lock)
+            return;
+        // DMA allocations belong to the old handle. Keep the requested size
+        // so attempt_reconnect can allocate against the replacement.
+        free_owned_buffers();
+        close_handle();
+    }
+
     void attempt_reconnect()
     {
-        // DMA buffers are scoped to the file descriptor behind the old handle,
-        // so release them while it is still open and reallocate against the new
-        // handle to keep the read path zero-copy.
         // stop_reads may hold this mutex waiting for our drain acknowledgment.
         std::unique_lock lifecycle_lock(m_read_lifecycle_mutex, std::try_to_lock);
         if (!lifecycle_lock)
             return;
         const bool owned = m_owned_reads.load(std::memory_order_acquire);
         const std::size_t owned_size = m_owned_buffer_size.load(std::memory_order_relaxed);
-        free_owned_buffers();
-
-        close_handle();
         auto result = open_matching_device();
         if (!result)
         {
@@ -984,6 +1209,9 @@ class BulkDevice::Impl
             return;
         }
 
+        // A read loop started while disconnected may have fallback buffers.
+        if (owned && !m_owned_allocations.empty())
+            free_owned_buffers();
         if (owned && !allocate_owned_buffers(owned_size))
         {
             // Out of memory: stop the read loop instead of submitting against
@@ -1010,6 +1238,8 @@ class BulkDevice::Impl
     }
 
     BulkConfig m_config;
+    const bool m_control_only;
+    std::vector<uint8_t> m_interfaces; // Claim order, primary first.
     libusb_context* m_context{};
     libusb_device_handle* m_handle{};
     EndpointInfo m_endpoint_info{};
@@ -1018,8 +1248,8 @@ class BulkDevice::Impl
     std::thread m_event_thread;
     inline static thread_local Impl* s_event_owner{};
     int* m_poll_completed{};
-    std::mutex m_manual_event_mutex;
-    std::unique_lock<std::mutex> lock_manual_events()
+    std::timed_mutex m_manual_event_mutex;
+    std::unique_lock<std::timed_mutex> lock_manual_events()
     {
         std::unique_lock lock(m_manual_event_mutex, std::defer_lock);
         if (!m_config.run_event_thread && s_event_owner != this)
@@ -1036,6 +1266,8 @@ class BulkDevice::Impl
     // completing writes; async_write_borrowed(), endpoint_info(), handle
     // (re)open, cancel, and close acquire this mutex.
     mutable std::mutex m_device_mutex;
+    std::vector<ControlRequest*> m_controls;
+    std::atomic<bool> m_disconnect_pending{false};
     ReadBufferProvider m_read_provider;
     ReadCallback m_read_callback;
     OwnedReadCallback m_owned_read_callback;
@@ -1081,12 +1313,18 @@ class BulkDevice::Impl
 
 tl::expected<BulkDevice, std::error_code> BulkDevice::open(const BulkConfig& config)
 {
+    return open_session(config, false);
+}
+
+tl::expected<BulkDevice, std::error_code> BulkDevice::open_session(const BulkConfig& config,
+                                                                   bool control_only)
+{
     if (!detail::valid_config(config))
     {
         return tl::make_unexpected(make_error_code(Error::InvalidArgument));
     }
 
-    auto implementation = std::make_unique<Impl>(config);
+    auto implementation = std::make_unique<Impl>(config, control_only);
     auto result = implementation->initialize();
     if (!result)
         return tl::make_unexpected(result.error());
@@ -1170,6 +1408,24 @@ tl::expected<void, std::error_code> BulkDevice::write(std::span<const uint8_t> d
     if (!m_impl)
         return tl::make_unexpected(make_error_code(Error::DeviceDisconnected));
     return m_impl->write(data, timeout, options);
+}
+
+tl::expected<std::size_t, std::error_code>
+BulkDevice::control_transfer(const ControlSetup& setup, std::span<uint8_t> data,
+                             std::chrono::milliseconds timeout)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(Error::DeviceDisconnected));
+    return m_impl->control_transfer(setup, data, timeout);
+}
+
+tl::expected<std::size_t, std::error_code>
+BulkDevice::control_transfer(const ControlSetup& setup, std::span<const uint8_t> data,
+                             std::chrono::milliseconds timeout)
+{
+    if (!m_impl)
+        return tl::make_unexpected(make_error_code(Error::DeviceDisconnected));
+    return m_impl->control_transfer(setup, data, timeout);
 }
 
 void BulkDevice::on_disconnect(std::function<void(const std::error_code&)> callback)
@@ -1265,6 +1521,18 @@ BulkDeviceBuilder& BulkDeviceBuilder::port_path(std::vector<uint8_t> path)
 BulkDeviceBuilder& BulkDeviceBuilder::interface_number(uint8_t number)
 {
     m_config.bulk_interface.interface_number = number;
+    return *this;
+}
+
+BulkDeviceBuilder& BulkDeviceBuilder::extra_interface(uint8_t number)
+{
+    m_config.extra_interfaces.push_back(number);
+    return *this;
+}
+
+BulkDeviceBuilder& BulkDeviceBuilder::extra_interfaces(std::vector<uint8_t> numbers)
+{
+    m_config.extra_interfaces = std::move(numbers);
     return *this;
 }
 

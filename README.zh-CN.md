@@ -5,7 +5,7 @@
 现代 C++20 跨平台主机侧设备通信库，面向与嵌入式设备的通信场景。
 
 - **串口（`astrial::serial`）** — 基于内置独立版 ASIO 的异步/同步串口 I/O，支持跨平台端口发现（VID/PID、厂商、序列号）、运行时重配置、RS-232 控制线与 BREAK、借用式零拷贝 I/O 和断线自动重连，无外部运行时依赖。
-- **USB Bulk（`astrial::usb`）** — 基于 `libusb-1.0` 的 USB Bulk 传输，提供设备枚举、Builder 与配置结构体双风格打开、页对齐/零拷贝 DMA 读取、借用缓冲池（`BufferPool`）与背压、同步/异步写入、显式 ZLP 控制、可选 `poll_events()` 及断线自动重连。
+- **USB（`astrial::usb`）** — 基于 `libusb-1.0` 的 Bulk 传输和 EP0 控制传输，提供设备、接口和端点枚举、Builder 与配置结构体双风格打开、页对齐/零拷贝 DMA 读取、借用缓冲池（`BufferPool`）与背压、同步/异步写入、显式 ZLP 控制、可选 `poll_events()` 及断线自动重连。
 
 ## 平台支持
 
@@ -86,6 +86,28 @@ int main()
 }
 ```
 
+### USB 复合设备与 EP0 控制传输
+
+`BulkDevice::list_devices()` 和 `ControlDevice::list_devices()` 通过 `DeviceInfo::interfaces` 返回当前配置中各接口的所有备用设置（包括没有端点的接口）。可先查看接口的类、子类、协议和 `endpoints`，再选择打开方式：
+
+- **同时使用 Bulk 和控制接口**：在上面的 Bulk 构建器中添加 `.extra_interface(1)`，打开和重连时都会同时申请两个接口。Bulk 读写期间也可以调用 `device->control_transfer(setup, data)`。
+- **让内核驱动继续使用接口 0**：用 `ControlDevice` 只申请接口 1。该接口无需 Bulk 端点，默认不分离内核驱动。
+
+```cpp
+auto ctrl = astrial::usb::ControlDevice::builder()
+                .device(0x2fe3, 0x574d).interface_number(1).open();
+if (ctrl)
+{
+    std::array<uint8_t, 16> reply{};
+    // 向接口 1 发起厂商自定义 IN 请求，请根据固件协议填写请求码。
+    auto count = ctrl->control_transfer({0xc1, 0x01, 0, 1}, reply);
+    if (count)
+        std::cout << *count << " bytes received\n";
+}
+```
+
+OUT 请求、超时和手动轮询详见 [USB 使用指南](docs/usb.md)。
+
 也可直接包含总头文件 `<astrial/astrial.hpp>`（或 `<astrial.hpp>`），链接 `astrial::astrial` 或 `astrial::usb` 时会自动包含 USB 接口。
 
 ## 构建与集成
@@ -111,20 +133,20 @@ Astrial 导出三个标准 CMake 目标（支持 `find_package(astrial CONFIG RE
 
 - `astrial::astrial` — 聚合目标（始终链接 `astrial::serial`，启用 USB 时同时链接 `astrial::usb`）
 - `astrial::serial` — 纯串口传输（零外部运行时依赖）
-- `astrial::usb` — USB Bulk 传输（链接 `libusb-1.0`）
+- `astrial::usb` — USB Bulk 与控制传输（链接 `libusb-1.0`）
 
 ```cmake
 include(FetchContent)
 FetchContent_Declare(astrial
     GIT_REPOSITORY https://github.com/starwey604/astrial.git
-    GIT_TAG        v0.1.0)
+    GIT_TAG        v0.2.0)
 FetchContent_MakeAvailable(astrial)
 target_link_libraries(my_app PRIVATE astrial::astrial)
 ```
 
 | CMake 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ASTRIAL_ENABLE_USB` | `AUTO` | USB Bulk 传输开关：`AUTO`、`ON` 或 `OFF` |
+| `ASTRIAL_ENABLE_USB` | `AUTO` | USB 传输开关：`AUTO`、`ON` 或 `OFF` |
 | `ASTRIAL_BUILD_EXAMPLES` | `ON`（顶层项目） | 构建 `examples/` 下的示例程序 |
 | `ASTRIAL_BUILD_TESTS` | `ON`（顶层项目） | 构建并注册纯软件 CTest 目标 |
 | `ASTRIAL_BUILD_HIL` | `OFF` | 构建硬件在环（HIL）测试与工具 |
@@ -153,7 +175,7 @@ target_link_libraries(my_app PRIVATE astrial::astrial)
 ## 文档
 
 - [串口使用指南](docs/serial.md) — 串口配置、RS-232 控制线、BREAK、状态轮询、借用式零拷贝 I/O 与线程约束
-- [USB Bulk 使用指南](docs/usb.md) — 自有 DMA 读取、借用缓冲池 `BufferPool`、背压、同步/异步写入、ZLP、`poll_events()` 与统计计数
+- [USB 使用指南](docs/usb.md) — 描述符枚举、复合设备接口、EP0 控制传输、自有 DMA 读取、借用缓冲池 `BufferPool`、背压、同步/异步写入、ZLP、`poll_events()` 与统计计数
 - [示例代码](examples/) — 串口与 USB Bulk 完整示例
 
 ## 许可证

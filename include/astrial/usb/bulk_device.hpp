@@ -65,6 +65,25 @@ class BulkDevice
           std::chrono::milliseconds timeout = std::chrono::milliseconds{5000},
           WriteOptions options = {});
 
+    // EP0: data.size() supplies wLength. IN requires writable storage.
+    // Returns the data-stage byte count, excluding the setup packet.
+    tl::expected<std::size_t, std::error_code>
+    control_transfer(const ControlSetup& setup, std::span<uint8_t> data,
+                     std::chrono::milliseconds timeout = std::chrono::milliseconds{1000});
+    tl::expected<std::size_t, std::error_code>
+    control_transfer(const ControlSetup& setup, std::span<const uint8_t> data,
+                     std::chrono::milliseconds timeout = std::chrono::milliseconds{1000});
+
+    // Mutable arrays, vectors and fixed-extent spans convert to both overloads.
+    template <typename Buffer>
+        requires std::is_convertible_v<Buffer, std::span<uint8_t>>
+    tl::expected<std::size_t, std::error_code>
+    control_transfer(const ControlSetup& setup, Buffer&& data,
+                     std::chrono::milliseconds timeout = std::chrono::milliseconds{1000})
+    {
+        return control_transfer(setup, std::span<uint8_t>(data), timeout);
+    }
+
     void on_disconnect(std::function<void(const std::error_code&)> callback);
     void on_reconnect(std::function<void()> callback);
     [[nodiscard]] bool is_open() const noexcept;
@@ -84,6 +103,9 @@ class BulkDevice
     tl::expected<bool, std::error_code> poll_events(std::chrono::microseconds timeout);
 
   private:
+    friend class ControlDevice;
+    static tl::expected<BulkDevice, std::error_code> open_session(const BulkConfig& config,
+                                                                  bool control_only);
     class Impl;
     explicit BulkDevice(std::unique_ptr<Impl> implementation);
     std::unique_ptr<Impl> m_impl;
@@ -98,6 +120,8 @@ class BulkDeviceBuilder
     BulkDeviceBuilder& serial_number(std::string serial);
     BulkDeviceBuilder& port_path(std::vector<uint8_t> path);
     BulkDeviceBuilder& interface_number(uint8_t number);
+    BulkDeviceBuilder& extra_interface(uint8_t number);
+    BulkDeviceBuilder& extra_interfaces(std::vector<uint8_t> numbers);
     BulkDeviceBuilder& endpoints(uint8_t in, uint8_t out);
     BulkDeviceBuilder& read_queue_depth(std::size_t depth);
     BulkDeviceBuilder& auto_detach_kernel_driver(bool enable);

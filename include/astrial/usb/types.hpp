@@ -36,6 +36,45 @@ enum class Error
 const std::error_category& get_error_category();
 std::error_code make_error_code(Error error);
 
+enum class EndpointDirection : uint8_t
+{
+    Out = 0,
+    In = 1
+};
+enum class TransferType : uint8_t
+{
+    Control = 0,
+    Isochronous = 1,
+    Bulk = 2,
+    Interrupt = 3
+};
+
+struct EndpointDescriptor
+{
+    uint8_t address{};
+    EndpointDirection direction{EndpointDirection::Out};
+    TransferType transfer_type{TransferType::Bulk};
+    uint16_t max_packet_size{};
+};
+
+struct InterfaceInfo
+{
+    uint8_t interface_number{};
+    uint8_t alternate_setting{};
+    uint8_t interface_class{};
+    uint8_t interface_subclass{};
+    uint8_t interface_protocol{};
+    std::vector<EndpointDescriptor> endpoints;
+};
+
+struct ControlSetup
+{
+    uint8_t request_type{}; // bmRequestType: bit 7 set for IN, clear for OUT
+    uint8_t request{};      // bRequest
+    uint16_t value{};       // wValue, host byte order
+    uint16_t index{};       // wIndex, host byte order
+};
+
 struct DeviceInfo
 {
     uint16_t vendor_id{};
@@ -46,6 +85,8 @@ struct DeviceInfo
     std::string manufacturer;
     std::string product;
     std::string serial_number;
+    // All alternate settings in the active configuration, when available.
+    std::vector<InterfaceInfo> interfaces{};
 };
 
 struct DeviceSelector
@@ -70,6 +111,17 @@ struct BulkConfig
     std::size_t read_queue_depth{default_read_queue_depth};
     bool auto_detach_kernel_driver{true};
     bool auto_reconnect{true};
+    std::chrono::milliseconds reconnect_interval{500};
+    bool run_event_thread{true};
+    std::vector<uint8_t> extra_interfaces{};
+};
+
+struct ControlConfig
+{
+    DeviceSelector device;
+    uint8_t interface_number{};
+    bool auto_detach_kernel_driver{false};
+    bool auto_reconnect{false};
     std::chrono::milliseconds reconnect_interval{500};
     bool run_event_thread{true};
 };

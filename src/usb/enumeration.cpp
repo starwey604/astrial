@@ -43,6 +43,9 @@ tl::expected<std::vector<DeviceInfo>, std::error_code> BulkDevice::list_devices(
         if (port_count > 0)
             info.port_path.assign(ports, ports + port_count);
 
+        if (auto interfaces = detail::read_interfaces(devices[index]))
+            info.interfaces = std::move(*interfaces);
+
         libusb_device_handle* handle{};
         if (libusb_open(devices[index], &handle) == LIBUSB_SUCCESS)
         {

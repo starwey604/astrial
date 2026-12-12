@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: ISC
 
 cmake_minimum_required(VERSION 3.22)
-project(astrial VERSION 0.1.0 LANGUAGES CXX)
+project(astrial VERSION 0.2.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -104,7 +104,8 @@ set(_astrial_exports astrial astrial_serial astrial_core tl-expected)
 
 if(ASTRIAL_USB_ENABLED)
     add_library(astrial_usb
-        src/usb/bulk_device.cpp src/usb/buffer_pool.cpp src/usb/enumeration.cpp src/usb/types.cpp
+        src/usb/bulk_device.cpp src/usb/control_device.cpp
+        src/usb/buffer_pool.cpp src/usb/enumeration.cpp src/usb/types.cpp
         src/usb/detail/memory.cpp src/usb/detail/libusb_helpers.cpp)
     add_library(astrial::usb ALIAS astrial_usb)
     set_target_properties(astrial_usb PROPERTIES EXPORT_NAME usb)

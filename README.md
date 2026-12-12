@@ -5,7 +5,7 @@
 Modern C++20 cross-platform host-side transport library for embedded devices.
 
 - **Serial (`astrial::serial`)** — Async/sync serial I/O on vendored standalone ASIO, cross-platform port discovery (VID/PID, manufacturer, serial number), runtime reconfiguration, RS-232 modem lines & BREAK, borrowed zero-copy I/O, and auto-reconnect. Zero external runtime dependencies.
-- **USB Bulk (`astrial::usb`)** — `libusb-1.0`-backed USB Bulk transport with device discovery, builder & config open, page-aligned / zero-copy DMA reads, borrowed `BufferPool` with backpressure, sync/async writes, explicit ZLP control, optional `poll_events()`, and auto-reconnect.
+- **USB (`astrial::usb`)** — `libusb-1.0`-backed bulk and EP0 control transfers with interface and endpoint discovery, builder & config open, page-aligned / zero-copy DMA reads, borrowed `BufferPool` with backpressure, sync/async writes, explicit ZLP control, optional `poll_events()`, and auto-reconnect.
 
 ## Platform Support
 
@@ -86,6 +86,28 @@ int main()
 }
 ```
 
+### Composite USB and EP0 control
+
+`BulkDevice::list_devices()` and `ControlDevice::list_devices()` report every alternate setting in `DeviceInfo::interfaces`, including interfaces with no endpoints. Inspect each interface’s class, subclass, protocol and `endpoints` before choosing how to open it:
+
+- **Use bulk and control together:** add `.extra_interface(1)` to the bulk builder above. Both interfaces are claimed on open and reconnect. Call `device->control_transfer(setup, data)` alongside bulk reads and writes.
+- **Leave interface 0 with its kernel driver:** open only interface 1 with `ControlDevice`. It requires no bulk endpoints and defaults to keeping kernel drivers attached.
+
+```cpp
+auto ctrl = astrial::usb::ControlDevice::builder()
+                .device(0x2fe3, 0x574d).interface_number(1).open();
+if (ctrl)
+{
+    std::array<uint8_t, 16> reply{};
+    // Example vendor IN request to interface 1; use your firmware's request code.
+    auto count = ctrl->control_transfer({0xc1, 0x01, 0, 1}, reply);
+    if (count)
+        std::cout << *count << " bytes received\n";
+}
+```
+
+See the [USB guide](docs/usb.md) for OUT requests, timeouts and manual polling.
+
 You can also include `<astrial/astrial.hpp>` (or `<astrial.hpp>`), which exposes Serial and includes USB whenever `astrial::astrial` or `astrial::usb` is linked.
 
 ## Building & Integrating
@@ -111,20 +133,20 @@ Astrial exports three CMake targets (`find_package(astrial CONFIG REQUIRED)`, `a
 
 - `astrial::astrial` — Umbrella target (`astrial::serial` + `astrial::usb` when enabled)
 - `astrial::serial` — Serial transport only (zero external runtime dependencies)
-- `astrial::usb` — USB Bulk transport (`libusb-1.0`)
+- `astrial::usb` — USB bulk and control transfers (`libusb-1.0`)
 
 ```cmake
 include(FetchContent)
 FetchContent_Declare(astrial
     GIT_REPOSITORY https://github.com/starwey604/astrial.git
-    GIT_TAG        v0.1.0)
+    GIT_TAG        v0.2.0)
 FetchContent_MakeAvailable(astrial)
 target_link_libraries(my_app PRIVATE astrial::astrial)
 ```
 
 | CMake Option | Default | Description |
 | --- | --- | --- |
-| `ASTRIAL_ENABLE_USB` | `AUTO` | USB Bulk transport: `AUTO`, `ON`, or `OFF` |
+| `ASTRIAL_ENABLE_USB` | `AUTO` | USB transport: `AUTO`, `ON`, or `OFF` |
 | `ASTRIAL_BUILD_EXAMPLES` | `ON` (top-level) | Build executables under `examples/` |
 | `ASTRIAL_BUILD_TESTS` | `ON` (top-level) | Build and register software CTest targets |
 | `ASTRIAL_BUILD_HIL` | `OFF` | Build hardware-in-the-loop tests and tools |
@@ -153,7 +175,7 @@ Full reproducible benchmark source, Zephyr firmwares, Linux PTY (`epoll` vs `io_
 ## Documentation
 
 - [Serial Guide](docs/serial.md) — Configuration, RS-232 controls, BREAK, pinout polling, borrowed zero-copy I/O, and threading rules
-- [USB Bulk Guide](docs/usb.md) — Owned DMA reads, borrowed `BufferPool`, backpressure, sync/async writes, ZLP, `poll_events()`, and stats
+- [USB Guide](docs/usb.md) — Discovery, composite interfaces, EP0 control transfers, owned DMA reads, borrowed `BufferPool`, backpressure, sync/async writes, ZLP, `poll_events()`, and stats
 - [Examples](examples/) — Runnable `serial` and `usb` examples
 
 ## License

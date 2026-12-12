@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: ISC */
-// One simulated bulk endpoint in each direction. Completions run only when
+// Composite fake with bulk endpoints and a vendor interface. Completions run only when
 // the test queues them; dispatching identifies submits made inside a callback.
 #include "test_assert.hpp"
 #include <astrial/usb.hpp>
@@ -35,6 +35,64 @@ bool cancel_requested{};
 std::deque<libusb_transfer*> ready;
 int reads{}, inline_reads{}, writes{};
 uint8_t flags{};
+
+bool composite{};
+bool config_unavailable{};
+bool busy_extra{};
+int auto_detaches{};
+std::vector<int> claims, releases;
+
+constexpr usb::ControlSetup read_setup{0xc1, 0x42, 0xabcd, 0x1201};
+constexpr usb::ControlSetup write_setup{0x41, 0x17, 0x5678, 0x3401};
+constexpr std::array<uint8_t, 4> command{0x12, 0x34, 0x56, 0x78};
+using Reply = std::array<uint8_t, 258>;
+std::vector<libusb_transfer*> held_controls;
+bool hold_controls{};
+bool fail_control_submit{};
+int control_cancels{};
+libusb_transfer_status next_status = LIBUSB_TRANSFER_COMPLETED;
+
+void submit_control(libusb_transfer* transfer)
+{
+    ASTRIAL_REQUIRE(transfer->endpoint == 0 && transfer->timeout > 0);
+    auto* packet = transfer->buffer;
+    if (transfer->length == 8)
+    {
+        constexpr std::array<uint8_t, 8> setup{0x41, 0x17, 0x78, 0x56, 1, 0x34, 0, 0};
+        ASTRIAL_REQUIRE(std::equal(setup.begin(), setup.end(), packet));
+        transfer->actual_length = 0;
+    }
+    else if (packet[0] == 0xc1)
+    {
+        constexpr std::array<uint8_t, 8> setup{0xc1, 0x42, 0xcd, 0xab, 1, 0x12, 2, 1};
+        ASTRIAL_REQUIRE(transfer->length == 8 + 258);
+        ASTRIAL_REQUIRE(std::equal(setup.begin(), setup.end(), packet));
+        // Deliberately short IN data stage.
+        packet[8] = 0xa5;
+        packet[9] = 0x5a;
+        transfer->actual_length = 2;
+    }
+    else
+    {
+        constexpr std::array<uint8_t, 8> setup{0x41, 0x17, 0x78, 0x56, 1, 0x34, 4, 0};
+        ASTRIAL_REQUIRE(transfer->length == 12);
+        ASTRIAL_REQUIRE(std::equal(setup.begin(), setup.end(), packet));
+        ASTRIAL_REQUIRE(std::equal(command.begin(), command.end(), packet + 8));
+        transfer->actual_length = 4;
+    }
+    transfer->status = std::exchange(next_status, LIBUSB_TRANSFER_COMPLETED);
+    if (hold_controls)
+        held_controls.push_back(transfer);
+    else
+        ready.push_back(transfer);
+}
+
+void dispatch_last_control()
+{
+    ready.push_back(held_controls.back());
+    held_controls.pop_back();
+    changed.notify_all();
+}
 
 void wait_reads(int n)
 {
@@ -76,20 +134,47 @@ extern "C"
         desc->idVendor = desc->idProduct = 1;
         return 0;
     }
+    uint8_t __wrap_libusb_get_bus_number(libusb_device*) { return 3; }
+    uint8_t __wrap_libusb_get_device_address(libusb_device*) { return 5; }
+    int __wrap_libusb_get_port_numbers(libusb_device*, uint8_t* ports, int size)
+    {
+        ASTRIAL_REQUIRE(size > 0);
+        ports[0] = 7;
+        return 1;
+    }
     int __wrap_libusb_open(libusb_device* dev, libusb_device_handle** handle)
     {
         *handle = reinterpret_cast<libusb_device_handle*>(dev);
         return 0;
     }
     void __wrap_libusb_close(libusb_device_handle*) {}
-    int __wrap_libusb_claim_interface(libusb_device_handle*, int) { return 0; }
-    int __wrap_libusb_release_interface(libusb_device_handle*, int) { return 0; }
+    int __wrap_libusb_set_auto_detach_kernel_driver(libusb_device_handle*, int enabled)
+    {
+        ASTRIAL_REQUIRE(enabled == 1);
+        ++auto_detaches;
+        return 0;
+    }
+    int __wrap_libusb_claim_interface(libusb_device_handle*, int number)
+    {
+        claims.push_back(number);
+        return busy_extra && number == 1 ? LIBUSB_ERROR_BUSY : LIBUSB_SUCCESS;
+    }
+    int __wrap_libusb_release_interface(libusb_device_handle*, int number)
+    {
+        std::lock_guard lock(mutex);
+        ASTRIAL_REQUIRE(held_controls.empty() && ready.empty() && !pending_read && !held_write);
+        releases.push_back(number);
+        changed.notify_all();
+        return 0;
+    }
     unsigned char* __wrap_libusb_dev_mem_alloc(libusb_device_handle*, size_t) { return nullptr; }
     int __wrap_libusb_get_active_config_descriptor(libusb_device*, libusb_config_descriptor** desc)
     {
+        if (config_unavailable)
+            return LIBUSB_ERROR_ACCESS;
         static libusb_endpoint_descriptor endpoints[2]{};
         endpoints[0].bEndpointAddress = 0x81;
-        endpoints[1].bEndpointAddress = 0x01;
+        endpoints[1].bEndpointAddress = composite ? 0x02 : 0x01;
         for (auto& ep : endpoints)
         {
             ep.bmAttributes = LIBUSB_TRANSFER_TYPE_BULK;
@@ -98,10 +183,17 @@ extern "C"
         static libusb_interface_descriptor alt{};
         alt.bNumEndpoints = 2;
         alt.endpoint = endpoints;
-        static libusb_interface iface{&alt, 1};
+        static libusb_interface_descriptor vendor[2]{};
+        vendor[0].bInterfaceNumber = 1;
+        vendor[0].bInterfaceClass = 0xff;
+        vendor[0].bInterfaceSubClass = 0x57;
+        vendor[0].bInterfaceProtocol = 0x43;
+        vendor[1] = vendor[0];
+        vendor[1].bAlternateSetting = 1;
+        static libusb_interface interfaces[]{{&alt, 1}, {vendor, 2}};
         static libusb_config_descriptor config{};
-        config.bNumInterfaces = 1;
-        config.interface = &iface;
+        config.bNumInterfaces = composite ? 2 : 1;
+        config.interface = interfaces;
         *desc = &config;
         return 0;
     }
@@ -109,7 +201,13 @@ extern "C"
     int __wrap_libusb_submit_transfer(libusb_transfer* transfer)
     {
         std::lock_guard lock(mutex);
-        if (transfer->endpoint == 0x81)
+        if (transfer->type == LIBUSB_TRANSFER_TYPE_CONTROL)
+        {
+            if (std::exchange(fail_control_submit, false))
+                return LIBUSB_ERROR_NO_DEVICE;
+            submit_control(transfer);
+        }
+        else if (transfer->endpoint == 0x81)
         {
             ASTRIAL_REQUIRE_MSG(pending_read == nullptr, "duplicate read");
             pending_read = transfer;
@@ -136,6 +234,14 @@ extern "C"
     int __wrap_libusb_cancel_transfer(libusb_transfer* transfer)
     {
         std::lock_guard lock(mutex);
+        if (std::find(held_controls.begin(), held_controls.end(), transfer) != held_controls.end())
+        {
+            transfer->status = LIBUSB_TRANSFER_CANCELLED;
+            transfer->actual_length = 0;
+            ++control_cancels;
+            changed.notify_all();
+            return LIBUSB_SUCCESS;
+        }
         if (transfer == held_write)
         {
             transfer->status = LIBUSB_TRANSFER_CANCELLED;
@@ -288,6 +394,288 @@ void test_write_contract(bool threaded)
 #endif
     ASTRIAL_REQUIRE(stats.reads_submitted == 0 && stats.reads_completed == 0 &&
                     stats.bytes_received == 0 && stats.errors == 0 && stats.reconnects == 0);
+}
+
+using namespace std::chrono_literals;
+
+usb::BulkDeviceBuilder composite_builder()
+{
+    return usb::BulkDevice::builder()
+        .device(1, 1)
+        .endpoints(0x81, 0x02)
+        .read_queue_depth(1)
+        .extra_interfaces({0, 1})
+        .extra_interface(1)
+        .auto_reconnect(false);
+}
+
+void reset_claims()
+{
+    claims.clear();
+    releases.clear();
+    auto_detaches = 0;
+}
+
+void test_discovery_and_claims()
+{
+    composite = true;
+    expect_default_timeout = false;
+    reset_claims();
+    const auto devices = usb::BulkDevice::list_devices();
+    ASTRIAL_REQUIRE(devices && devices->size() == 1);
+    const auto& info = devices->front();
+    ASTRIAL_REQUIRE(info.bus_number == 3 && info.device_address == 5);
+    ASTRIAL_REQUIRE(info.interfaces.size() == 3);
+    const auto& bulk = info.interfaces[0];
+    ASTRIAL_REQUIRE(bulk.interface_number == 0 && bulk.alternate_setting == 0);
+    ASTRIAL_REQUIRE(bulk.endpoints.size() == 2);
+    const auto& in = bulk.endpoints[0];
+    const auto& out = bulk.endpoints[1];
+    ASTRIAL_REQUIRE(in.address == 0x81 && in.direction == usb::EndpointDirection::In);
+    ASTRIAL_REQUIRE(out.address == 0x02 && out.direction == usb::EndpointDirection::Out);
+    for (const auto& ep : bulk.endpoints)
+        ASTRIAL_REQUIRE(ep.transfer_type == usb::TransferType::Bulk && ep.max_packet_size == 64);
+    const auto& vendor = info.interfaces[1];
+    ASTRIAL_REQUIRE(vendor.interface_number == 1 && vendor.alternate_setting == 0);
+    ASTRIAL_REQUIRE(vendor.interface_class == 0xff && vendor.interface_subclass == 0x57 &&
+                    vendor.interface_protocol == 0x43 && vendor.endpoints.empty());
+    ASTRIAL_REQUIRE(info.interfaces[2].alternate_setting == 1);
+    config_unavailable = true;
+    const auto limited = usb::ControlDevice::list_devices();
+    ASTRIAL_REQUIRE(limited && limited->size() == 1 && limited->front().interfaces.empty());
+    config_unavailable = false;
+
+    auto missing = composite_builder().extra_interface(2).open();
+    ASTRIAL_REQUIRE(!missing && missing.error() == usb::Error::InvalidArgument);
+    usb::ControlConfig config;
+    config.interface_number = 2;
+    auto invalid = usb::ControlDevice::open(info, config);
+    ASTRIAL_REQUIRE(!invalid && invalid.error() == usb::Error::InvalidArgument);
+    ASTRIAL_REQUIRE(claims.empty());
+
+    busy_extra = true;
+    auto failed = composite_builder().open(info);
+    ASTRIAL_REQUIRE(!failed && failed.error() == usb::Error::InterfaceBusy);
+    ASTRIAL_REQUIRE(claims == std::vector<int>({0, 1}) && releases == std::vector<int>{0});
+    busy_extra = false;
+}
+
+template <class Device> void test_control_data(Device& device)
+{
+    Reply reply{};
+    reply.fill(0x77);
+    auto received = device.control_transfer(read_setup, std::span(reply));
+    ASTRIAL_REQUIRE(received && *received == 2);
+    ASTRIAL_REQUIRE(reply[0] == 0xa5 && reply[1] == 0x5a && reply[2] == 0x77);
+    auto sent = device.control_transfer(write_setup, command);
+    ASTRIAL_REQUIRE(sent && *sent == command.size());
+    ASTRIAL_REQUIRE(device.control_transfer(write_setup, std::span<const uint8_t>{}).value() == 0);
+    auto writable = command;
+    ASTRIAL_REQUIRE(device.control_transfer(write_setup, writable).value() == command.size());
+
+    auto invalid = device.control_transfer(read_setup, command);
+    ASTRIAL_REQUIRE(!invalid && invalid.error() == usb::Error::InvalidArgument);
+    std::vector<uint8_t> oversized(65536);
+    invalid = device.control_transfer(read_setup, oversized);
+    ASTRIAL_REQUIRE(!invalid && invalid.error() == usb::Error::InvalidArgument);
+    invalid = device.control_transfer(read_setup, reply, 0ms);
+    ASTRIAL_REQUIRE(!invalid && invalid.error() == usb::Error::InvalidArgument);
+
+    for (const auto& [status, expected] :
+         {std::pair{LIBUSB_TRANSFER_STALL, usb::Error::TransferStalled},
+          std::pair{LIBUSB_TRANSFER_TIMED_OUT, usb::Error::TransferTimeout},
+          std::pair{LIBUSB_TRANSFER_OVERFLOW, usb::Error::TransferOverflow}})
+    {
+        next_status = status;
+        auto result = device.control_transfer(write_setup, command);
+        ASTRIAL_REQUIRE(!result && result.error() == expected);
+    }
+
+    hold_controls = true;
+    control_cancels = 0;
+    auto timed = std::async(std::launch::async,
+                            [&] { return device.control_transfer(read_setup, reply, 15ms); });
+    {
+        std::unique_lock lock(mutex);
+        ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return control_cancels == 1; }));
+        ASTRIAL_REQUIRE(timed.wait_for(5ms) == std::future_status::timeout);
+        dispatch_last_control();
+    }
+    auto result = timed.get();
+    ASTRIAL_REQUIRE(!result && result.error() == usb::Error::TransferTimeout);
+    hold_controls = false;
+}
+
+template <class Device> void test_control_close(Device& device)
+{
+    hold_controls = true;
+    control_cancels = 0;
+    auto transfer = std::async(std::launch::async,
+                               [&] { return device.control_transfer(write_setup, command, 5s); });
+    std::unique_lock lock(mutex);
+    ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return held_controls.size() == 1; }));
+    auto closing = std::async(std::launch::async, [&] { device.close(); });
+    ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return control_cancels == 1; }));
+    ASTRIAL_REQUIRE(closing.wait_for(5ms) == std::future_status::timeout);
+    ASTRIAL_REQUIRE(transfer.wait_for(0ms) == std::future_status::timeout);
+    dispatch_last_control();
+    lock.unlock();
+    closing.get();
+    auto result = transfer.get();
+    ASTRIAL_REQUIRE(!result && result.error() == usb::Error::TransferCancelled);
+    ASTRIAL_REQUIRE(device.state() == usb::State::Closed);
+    hold_controls = false;
+}
+
+void test_bulk_control(bool threaded)
+{
+    reset_claims();
+    auto device = composite_builder().run_event_thread(threaded).open().value();
+    ASTRIAL_REQUIRE(auto_detaches == 1 && claims == std::vector<int>({0, 1}));
+    std::promise<void> checked;
+    ASTRIAL_REQUIRE(device.start_reads({64}, [](auto, auto) {}));
+    hold_writes = true;
+    ASTRIAL_REQUIRE(device.async_write(
+        command,
+        [&](auto error, auto)
+        {
+            ASTRIAL_REQUIRE(!error);
+            auto nested = device.control_transfer(write_setup, command);
+            ASTRIAL_REQUIRE(!nested && nested.error() == std::errc::resource_deadlock_would_occur);
+            checked.set_value();
+        }));
+    test_control_data(device);
+    {
+        std::lock_guard lock(mutex);
+        ASTRIAL_REQUIRE(held_write && pending_read);
+        ready.push_back(std::exchange(held_write, nullptr));
+        hold_writes = false;
+        changed.notify_all();
+    }
+    if (!threaded)
+        ASTRIAL_REQUIRE(device.poll_events(0us).value());
+    checked.get_future().get();
+    ASTRIAL_REQUIRE(device.write(command));
+    test_control_close(device);
+    ASTRIAL_REQUIRE(releases == std::vector<int>({1, 0}));
+}
+
+void test_control_device(bool threaded)
+{
+    reset_claims();
+    auto devices = usb::ControlDevice::list_devices().value();
+    auto opened = usb::ControlDevice::builder().interface_number(1).run_event_thread(threaded).open(
+        devices.front());
+    ASTRIAL_REQUIRE(opened && auto_detaches == 0 && claims == std::vector<int>{1});
+    auto device = std::move(*opened);
+    ASTRIAL_REQUIRE(!opened->is_open() && opened->state() == usb::State::Closed);
+    auto moved = opened->control_transfer(write_setup, command);
+    ASTRIAL_REQUIRE(!moved && moved.error() == usb::Error::DeviceDisconnected);
+    ASTRIAL_REQUIRE(opened->poll_events(0us).error() == usb::Error::DeviceDisconnected);
+    opened->close();
+    ASTRIAL_REQUIRE(device.is_open());
+    test_control_data(device);
+    test_control_close(device);
+    ASTRIAL_REQUIRE(releases == std::vector<int>{1});
+}
+
+void test_control_disconnect(bool threaded)
+{
+    reset_claims();
+    auto device = usb::ControlDevice::builder()
+                      .vendor_id(1)
+                      .product_id(1)
+                      .port_path({7})
+                      .interface_number(1)
+                      .run_event_thread(threaded)
+                      .auto_reconnect(!threaded, 0ms)
+                      .open()
+                      .value();
+    std::promise<void> disconnected;
+    device.on_disconnect(
+        [&](auto error)
+        {
+            ASTRIAL_REQUIRE(error == usb::Error::DeviceDisconnected);
+            auto nested = device.control_transfer(write_setup, command);
+            ASTRIAL_REQUIRE(!nested && nested.error() == std::errc::resource_deadlock_would_occur);
+            disconnected.set_value();
+        });
+    fail_control_submit = true;
+    auto result = device.control_transfer(write_setup, command);
+    ASTRIAL_REQUIRE(!result && result.error() == usb::Error::DeviceDisconnected);
+    ASTRIAL_REQUIRE(disconnected.get_future().wait_for(2s) == std::future_status::ready);
+    if (threaded)
+    {
+        ASTRIAL_REQUIRE(device.state() == usb::State::Disconnected);
+        std::unique_lock lock(mutex);
+        ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return releases.size() == 1; }));
+    }
+    else
+    {
+        ASTRIAL_REQUIRE(device.state() == usb::State::Reconnecting);
+        bool reconnected = false;
+        device.on_reconnect([&] { reconnected = true; });
+        ASTRIAL_REQUIRE(device.poll_events(0us));
+        ASTRIAL_REQUIRE(reconnected && device.is_open());
+        ASTRIAL_REQUIRE(claims == std::vector<int>({1, 1}));
+        ASTRIAL_REQUIRE(device.control_transfer(write_setup, command));
+    }
+    device.close();
+    ASTRIAL_REQUIRE(claims == releases);
+}
+
+void test_concurrent_controls(bool disconnect)
+{
+    reset_claims();
+    auto device = composite_builder().auto_reconnect(true, 0ms).open().value();
+    std::promise<void> reconnected;
+    device.on_reconnect([&] { reconnected.set_value(); });
+    device.on_disconnect(
+        [&](auto error)
+        {
+            ASTRIAL_REQUIRE(error == usb::Error::DeviceDisconnected);
+            ASTRIAL_REQUIRE(device.state() == usb::State::Reconnecting);
+        });
+    hold_controls = true;
+    control_cancels = 0;
+    Reply reply{};
+    auto first = std::async(std::launch::async,
+                            [&] { return device.control_transfer(read_setup, reply, 5s); });
+    std::unique_lock lock(mutex);
+    ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return held_controls.size() == 1; }));
+    auto second = std::async(std::launch::async,
+                             [&] { return device.control_transfer(write_setup, command, 5s); });
+    ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return held_controls.size() == 2; }));
+    // Complete in reverse order. A disconnect must drain the first before reclaim.
+    if (disconnect)
+        held_controls.back()->status = LIBUSB_TRANSFER_NO_DEVICE;
+    dispatch_last_control();
+    if (disconnect)
+    {
+        ASTRIAL_REQUIRE(changed.wait_for(lock, 2s, [] { return control_cancels == 1; }));
+        ASTRIAL_REQUIRE(releases.empty());
+    }
+    dispatch_last_control();
+    lock.unlock();
+    auto a = first.get();
+    auto b = second.get();
+    hold_controls = false;
+    if (disconnect)
+    {
+        ASTRIAL_REQUIRE(!a && a.error() == usb::Error::TransferCancelled);
+        ASTRIAL_REQUIRE(!b && b.error() == usb::Error::DeviceDisconnected);
+        ASTRIAL_REQUIRE(reconnected.get_future().wait_for(2s) == std::future_status::ready);
+        ASTRIAL_REQUIRE(claims == std::vector<int>({0, 1, 0, 1}));
+        ASTRIAL_REQUIRE(releases == std::vector<int>({1, 0}) && auto_detaches == 2);
+        ASTRIAL_REQUIRE(device.control_transfer(write_setup, command));
+    }
+    else
+    {
+        ASTRIAL_REQUIRE(a && *a == 2 && reply[0] == 0xa5);
+        ASTRIAL_REQUIRE(b && *b == 4);
+    }
+    device.close();
+    ASTRIAL_REQUIRE(claims.size() == releases.size());
 }
 } // namespace
 
@@ -496,4 +884,13 @@ int main()
     test_pool();
     test_write_contract(true);
     test_write_contract(false);
+    test_discovery_and_claims();
+    for (bool threaded : {true, false})
+    {
+        test_bulk_control(threaded);
+        test_control_device(threaded);
+        test_control_disconnect(threaded);
+    }
+    test_concurrent_controls(false);
+    test_concurrent_controls(true);
 }

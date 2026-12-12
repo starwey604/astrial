@@ -16,6 +16,8 @@ std::error_code from_transfer_status(libusb_transfer_status status);
 std::string read_string(libusb_device_handle* handle, uint8_t index);
 bool valid_config(const BulkConfig& config);
 bool matches_port_path(libusb_device* device, const std::vector<uint8_t>& expected);
-tl::expected<EndpointInfo, std::error_code> inspect_bulk_interface(libusb_device* device,
-                                                                   const BulkInterface& wanted);
+tl::expected<std::vector<InterfaceInfo>, std::error_code> read_interfaces(libusb_device* device);
+tl::expected<EndpointInfo, std::error_code> inspect_interfaces(libusb_device* device,
+                                                               std::span<const uint8_t> numbers,
+                                                               const BulkInterface* bulk);
 } // namespace astrial::usb::detail
